@@ -1,0 +1,36 @@
+# API
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+pydantic-settings==2.5.2
+python-multipart==0.0.12
+
+# Database
+sqlalchemy==2.0.35
+greenlet>=3.0.0           # required by SQLAlchemy async
+asyncpg==0.29.0          # async PostgreSQL driver
+psycopg2-binary==2.9.9   # sync driver for Celery workers
+pgvector==0.3.2           # pgvector SQLAlchemy type
+
+# Task queue
+celery[redis]==5.4.0
+redis==5.1.1
+flower==2.0.1             # Celery monitoring UI
+
+# Face detection & embedding
+insightface==0.7.3        # ArcFace buffalo_l model
+onnxruntime==1.19.2        # CPU inference (swap for onnxruntime-gpu on Linux+CUDA)
+opencv-python-headless==4.10.0.84
+
+# Clustering
+scikit-learn==1.5.2
+faiss-cpu==1.7.4          # CPU build (swap for faiss-gpu on Linux+CUDA)
+
+# Storage
+boto3==1.35.25
+
+# Utils
+numpy==1.26.4
+pillow==10.4.0
+python-dotenv==1.0.1
+alembic==1.13.2           # DB migrations
