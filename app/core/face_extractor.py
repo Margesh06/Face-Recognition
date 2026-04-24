@@ -103,6 +103,24 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
             rel_w = (x2 - x1) / w
             rel_h = (y2 - y1) / h
 
+            # ── Quality filters ───────────────────────────────────────────
+            # Crop for quality checks (no margin yet)
+            qx1, qy1 = max(0, int(x1)), max(0, int(y1))
+            qx2, qy2 = min(w, int(x2)), min(h, int(y2))
+            face_crop_raw = img[qy1:qy2, qx1:qx2]
+
+            if face_crop_raw.size == 0:
+                continue
+
+            # Blur filter — Laplacian variance; sharp faces have high variance
+            if settings.face_min_blur_score > 0:
+                gray = cv2.cvtColor(face_crop_raw, cv2.COLOR_BGR2GRAY)
+                blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                if blur_score < settings.face_min_blur_score:
+                    logger.debug("Rejected face: too blurry (blur_score=%.1f)", blur_score)
+                    continue
+            # ─────────────────────────────────────────────────────────────
+
             # L2-normalise embedding for cosine similarity via dot product
             emb = face.normed_embedding.astype(np.float32)
 
