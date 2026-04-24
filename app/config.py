@@ -39,9 +39,9 @@ class Settings(BaseSettings):
 
     # Clustering
     # DBSCAN: eps = cosine distance threshold (0 = identical, 1 = orthogonal)
-    dbscan_eps: float = 0.35       # faces within this distance are in same cluster
+    dbscan_eps: float = 0.50       # (0.35)faces within this distance are in same cluster
     dbscan_min_samples: int = 1    # 1 = every face forms a cluster (no noise label)
-    cluster_merge_threshold: float = 0.30  # for cross-event person merging
+    cluster_merge_threshold: float = 0.45  # (0.30) for cross-event person merging
 
     # API
     secret_key: str = "change-me-in-production"
