@@ -52,7 +52,7 @@ from app.db import get_async_session
 from app.models import Cluster, Event, Face, Photo
 from app.storage.s3 import generate_presigned_url, upload_bytes_async
 from app.workers.celery_app import cluster_and_assign_task, extract_faces_task
-from app.core.face_extractor import extract_faces
+from app.core.face_extractor import extract_faces, get_face_app
 from app.core.clustering import GlobalClusterMatcher
 
 logger = logging.getLogger(__name__)
@@ -607,3 +607,123 @@ async def search_by_selfie(
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+# ── FACE COMPARISON — debug tool ──────────────────────────────────────────────
+
+class FaceCompareResult(BaseModel):
+    similarity: float          # cosine similarity, 0–1 (higher = more similar)
+    distance: float            # cosine distance = 1 - similarity
+    same_person: bool          # True if distance < cluster_merge_threshold
+    face_a: dict
+    face_b: dict
+
+
+def _extract_for_compare(image_bytes: bytes, label: str):
+    """
+    Like extract_faces but more permissive:
+    - Upscales tiny images (< 256px) so InsightFace can re-detect a face crop
+    - Lowers detection score threshold to 0.30 (vs 0.70 in normal pipeline)
+    """
+    import cv2 as _cv2
+    import numpy as _np
+    from insightface.app import FaceAnalysis as _FA
+
+    nparr = _np.frombuffer(image_bytes, _np.uint8)
+    img = _cv2.imdecode(nparr, _cv2.IMREAD_COLOR)
+    if img is None:
+        return None, "Could not decode image"
+
+    h, w = img.shape[:2]
+
+    # Upscale if the image is a small face crop (e.g. 160x160 avatar)
+    if max(h, w) < 256:
+        scale = 256 / max(h, w)
+        img = _cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=_cv2.INTER_CUBIC)
+        h, w = img.shape[:2]
+
+    app = get_face_app()
+    raw_faces = app.get(img)
+
+    # Accept any face above 0.30 score (permissive, just for comparison)
+    MIN_SCORE = 0.30
+    faces = [f for f in raw_faces if float(f.det_score) >= MIN_SCORE]
+
+    if not faces:
+        # Last resort: return raw_faces ignoring score if at least one was found
+        faces = raw_faces
+
+    if not faces:
+        return None, "No face detected"
+
+    best = max(faces, key=lambda f: float(f.det_score))
+    emb = best.normed_embedding.astype(_np.float32)
+
+    age = float(best.age) if hasattr(best, "age") and best.age is not None else None
+    gender = ("male" if best.gender == 1 else "female") if hasattr(best, "gender") and best.gender is not None else None
+
+    x1, y1, x2, y2 = best.bbox.astype(float)
+    bbox = (max(0, x1/w), max(0, y1/h), min(1, (x2-x1)/w), min(1, (y2-y1)/h))
+
+    return {
+        "embedding": emb,
+        "detection_score": round(float(best.det_score), 3),
+        "bbox": bbox,
+        "age_estimate": age,
+        "gender_estimate": gender,
+        "faces_detected": len(raw_faces),
+    }, None
+
+
+@app.post("/api/v1/debug/compare-faces", response_model=FaceCompareResult)
+async def compare_faces(
+    file_a: UploadFile = File(...),
+    file_b: UploadFile = File(...),
+):
+    """
+    Upload two images → extract best face from each → return cosine similarity.
+    Used to debug side-face / front-face merge issues.
+    """
+    import numpy as np
+
+    data_a = await file_a.read()
+    data_b = await file_b.read()
+
+    loop = asyncio.get_event_loop()
+    (face_a_info, err_a), (face_b_info, err_b) = await asyncio.gather(
+        loop.run_in_executor(None, _extract_for_compare, data_a, "compare_a"),
+        loop.run_in_executor(None, _extract_for_compare, data_b, "compare_b"),
+    )
+
+    if err_a or face_a_info is None:
+        raise HTTPException(422, f"Image A: {err_a or 'No face detected'}")
+    if err_b or face_b_info is None:
+        raise HTTPException(422, f"Image B: {err_b or 'No face detected'}")
+
+    emb_a = face_a_info["embedding"]
+    emb_b = face_b_info["embedding"]
+
+    # Cosine similarity (embeddings are already L2-normalised by InsightFace)
+    similarity = float(np.dot(emb_a, emb_b))
+    similarity = max(-1.0, min(1.0, similarity))  # clamp
+    distance = 1.0 - similarity
+
+    return FaceCompareResult(
+        similarity=round(similarity, 4),
+        distance=round(distance, 4),
+        same_person=distance < settings.cluster_merge_threshold,
+        face_a={
+            "detection_score": face_a_info["detection_score"],
+            "bbox": face_a_info["bbox"],
+            "age_estimate": face_a_info["age_estimate"],
+            "gender_estimate": face_a_info["gender_estimate"],
+            "faces_detected": face_a_info["faces_detected"],
+        },
+        face_b={
+            "detection_score": face_b_info["detection_score"],
+            "bbox": face_b_info["bbox"],
+            "age_estimate": face_b_info["age_estimate"],
+            "gender_estimate": face_b_info["gender_estimate"],
+            "faces_detected": face_b_info["faces_detected"],
+        },
+    )

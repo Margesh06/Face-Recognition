@@ -93,6 +93,7 @@
   <div class="tab active" onclick="switchTab('upload')">📤 Upload Photos</div>
   <div class="tab" onclick="switchTab('browse')">🖼 Browse Event</div>
   <div class="tab" onclick="switchTab('selfie')">🔍 Find My Photos</div>
+  <div class="tab" onclick="switchTab('compare')">⚖️ Compare Faces</div>
 </div>
 
 <div class="content">
@@ -170,6 +171,83 @@
     </div>
   </div>
 
+  <!-- ── TAB 4: COMPARE FACES ──────────────────────────────────────────── -->
+  <div class="pane" id="pane-compare">
+    <div class="card">
+      <h2>Compare Two Faces</h2>
+      <p style="font-size:13px;color:#6b7280;margin-bottom:18px">Upload two photos — we'll extract the best face from each and compute how similar they are. Useful for debugging side-face clustering issues.</p>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+        <!-- Face A -->
+        <div style="border:2px dashed #d1d5db;border-radius:10px;padding:20px;text-align:center">
+          <div style="font-size:13px;font-weight:600;color:#555;margin-bottom:10px">Face A</div>
+          <div id="previewA" style="width:120px;height:120px;border-radius:10px;background:#f3f4f6;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:36px">👤</div>
+          <input type="file" id="fileA" accept="image/jpeg,image/png,image/webp" onchange="previewCompare('A')" style="font-size:12px">
+        </div>
+
+        <!-- Face B -->
+        <div style="border:2px dashed #d1d5db;border-radius:10px;padding:20px;text-align:center">
+          <div style="font-size:13px;font-weight:600;color:#555;margin-bottom:10px">Face B</div>
+          <div id="previewB" style="width:120px;height:120px;border-radius:10px;background:#f3f4f6;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:36px">👤</div>
+          <input type="file" id="fileB" accept="image/jpeg,image/png,image/webp" onchange="previewCompare('B')" style="font-size:12px">
+        </div>
+      </div>
+
+      <br>
+      <button onclick="compareFaces()" id="compareBtn">Compare</button>
+      <div id="compareMsg"></div>
+    </div>
+
+    <!-- Result -->
+    <div class="card" id="compareResult" style="display:none">
+      <h2>Similarity Result</h2>
+
+      <!-- Meter bar -->
+      <div style="margin:16px 0">
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:#9ca3af;margin-bottom:4px">
+          <span>Different people</span>
+          <span>Same person</span>
+        </div>
+        <div style="background:#e5e7eb;border-radius:99px;height:14px;position:relative;overflow:hidden">
+          <div id="meterBar" style="height:100%;border-radius:99px;transition:width .5s ease;width:0%"></div>
+          <!-- threshold marker at distance=0.30 → similarity=0.70 -->
+          <div style="position:absolute;top:0;bottom:0;left:70%;width:2px;background:#6366f1;opacity:.5"></div>
+        </div>
+        <div style="font-size:11px;color:#9ca3af;text-align:right;margin-top:2px">threshold at 70% similarity</div>
+      </div>
+
+      <div id="compareVerdict" style="font-size:22px;font-weight:700;margin-bottom:16px;text-align:center"></div>
+
+      <!-- Stats grid -->
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px">
+        <div style="background:#f9fafb;border-radius:8px;padding:14px;text-align:center">
+          <div style="font-size:11px;color:#9ca3af;margin-bottom:4px">Similarity</div>
+          <div id="statSimilarity" style="font-size:22px;font-weight:700;color:#374151"></div>
+        </div>
+        <div style="background:#f9fafb;border-radius:8px;padding:14px;text-align:center">
+          <div style="font-size:11px;color:#9ca3af;margin-bottom:4px">Distance</div>
+          <div id="statDistance" style="font-size:22px;font-weight:700;color:#374151"></div>
+        </div>
+        <div style="background:#f9fafb;border-radius:8px;padding:14px;text-align:center">
+          <div style="font-size:11px;color:#9ca3af;margin-bottom:4px">Merge threshold</div>
+          <div style="font-size:22px;font-weight:700;color:#374151">0.30</div>
+        </div>
+      </div>
+
+      <!-- Face A vs B details -->
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div style="background:#f9fafb;border-radius:8px;padding:14px">
+          <div style="font-size:12px;font-weight:600;color:#6366f1;margin-bottom:8px">Face A details</div>
+          <div id="detailA" style="font-size:12px;color:#555;line-height:1.8"></div>
+        </div>
+        <div style="background:#f9fafb;border-radius:8px;padding:14px">
+          <div style="font-size:12px;font-weight:600;color:#6366f1;margin-bottom:8px">Face B details</div>
+          <div id="detailB" style="font-size:12px;color:#555;line-height:1.8"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
 </div><!-- /content -->
 
 <script>
@@ -187,7 +265,7 @@ checkHealth();
 // ── Tab switching ─────────────────────────────────────────────────────────
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach((t, i) => {
-    const names = ['upload', 'browse', 'selfie'];
+    const names = ['upload', 'browse', 'selfie', 'compare'];
     t.classList.toggle('active', names[i] === name);
   });
   document.querySelectorAll('.pane').forEach(p => {
@@ -355,6 +433,77 @@ function previewSelfie() {
   const preview = document.getElementById('selfiePreview');
   preview.src = URL.createObjectURL(file);
   preview.style.display = 'block';
+}
+
+// ── TAB 4: Compare Faces ───────────────────────────────────────────────────
+function previewCompare(side) {
+  const file = document.getElementById(`file${side}`).files[0];
+  if (!file) return;
+  const box = document.getElementById(`preview${side}`);
+  const img = document.createElement('img');
+  img.src = URL.createObjectURL(file);
+  img.style.cssText = 'width:100%;height:100%;object-fit:cover';
+  box.innerHTML = '';
+  box.appendChild(img);
+}
+
+async function compareFaces() {
+  const fileA = document.getElementById('fileA').files[0];
+  const fileB = document.getElementById('fileB').files[0];
+  if (!fileA) return setMsg('compareMsg', 'Select Face A image.', 'error');
+  if (!fileB) return setMsg('compareMsg', 'Select Face B image.', 'error');
+
+  const btn = document.getElementById('compareBtn');
+  btn.disabled = true;
+  setMsg('compareMsg', spinner('Extracting faces and computing similarity...'), 'info');
+  document.getElementById('compareResult').style.display = 'none';
+
+  const fd = new FormData();
+  fd.append('file_a', fileA);
+  fd.append('file_b', fileB);
+
+  try {
+    const r = await fetch(`${API}/api/v1/debug/compare-faces`, { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || JSON.stringify(data));
+
+    setMsg('compareMsg', '', '');
+
+    const simPct = Math.round(data.similarity * 100);
+    const isSame = data.same_person;
+
+    // Meter bar — color gradient based on similarity
+    const bar = document.getElementById('meterBar');
+    bar.style.width = `${Math.max(0, simPct)}%`;
+    bar.style.background = isSame
+      ? 'linear-gradient(90deg,#34d399,#10b981)'
+      : simPct > 55
+        ? 'linear-gradient(90deg,#fbbf24,#f59e0b)'
+        : 'linear-gradient(90deg,#f87171,#ef4444)';
+
+    // Verdict
+    document.getElementById('compareVerdict').innerHTML = isSame
+      ? `<span style="color:#059669">✅ Likely the same person</span>`
+      : `<span style="color:#dc2626">❌ Likely different people</span>`;
+
+    document.getElementById('statSimilarity').textContent = `${simPct}%`;
+    document.getElementById('statDistance').textContent = data.distance.toFixed(3);
+
+    const fmtFace = f => `
+      Detection score: <strong>${f.detection_score}</strong><br>
+      Faces in image: <strong>${f.faces_detected}</strong><br>
+      ${f.age_estimate ? `Age estimate: <strong>${f.age_estimate}</strong><br>` : ''}
+      ${f.gender_estimate ? `Gender: <strong>${f.gender_estimate}</strong><br>` : ''}
+    `;
+    document.getElementById('detailA').innerHTML = fmtFace(data.face_a);
+    document.getElementById('detailB').innerHTML = fmtFace(data.face_b);
+
+    document.getElementById('compareResult').style.display = '';
+  } catch (e) {
+    setMsg('compareMsg', `❌ ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function searchSelfie() {
