@@ -44,7 +44,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import select, func, distinct
+from sqlalchemy import select, func, distinct, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -53,7 +53,6 @@ from app.models import Cluster, Event, Face, Photo
 from app.storage.s3 import generate_presigned_url, upload_bytes_async
 from app.workers.celery_app import cluster_and_assign_task, extract_faces_task
 from app.core.face_extractor import extract_faces
-from app.core.clustering import GlobalClusterMatcher
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -574,24 +573,24 @@ async def search_by_selfie(
     # Pick the highest-confidence face from the selfie
     best_face = max(result.faces, key=lambda f: f.detection_score)
 
-    # Load all cluster centroids and find the nearest one
-    import numpy as np
-    cluster_rows = (await db.execute(
-        select(Cluster.id, Cluster.centroid)
-        .where(Cluster.centroid.isnot(None))
-    )).all()
+    # Find nearest cluster centroid via pgvector ANN
+    vec_str = "[" + ",".join(f"{v:.8f}" for v in best_face.embedding.tolist()) + "]"
+    threshold = 1.0 - settings.cluster_merge_threshold
+    await db.execute(text(f"SET LOCAL ivfflat.probes = {settings.pgvector_probes}"))
+    ann_rows = (await db.execute(
+        text(f"""
+            SELECT id, 1.0 - (centroid <=> '{vec_str}'::vector) AS similarity
+            FROM   clusters
+            ORDER BY centroid <=> '{vec_str}'::vector
+            LIMIT  1
+        """)
+    )).fetchall()
 
-    if not cluster_rows:
+    if not ann_rows or float(ann_rows[0].similarity) < threshold:
         return SelfieMatchResult(matched=False, cluster_id=None, similarity=0.0, gallery=None)
 
-    matcher = GlobalClusterMatcher()
-    matcher.load([(str(r.id), np.array(r.centroid, dtype=np.float32)) for r in cluster_rows])
-
-    match = matcher.find_nearest(best_face.embedding)
-    if not match:
-        return SelfieMatchResult(matched=False, cluster_id=None, similarity=0.0, gallery=None)
-
-    matched_cluster_id, similarity = match
+    matched_cluster_id = str(ann_rows[0].id)
+    similarity = float(ann_rows[0].similarity)
 
     # Reuse existing person_gallery endpoint — returns photos grouped by event
     gallery = await person_gallery(matched_cluster_id, db)

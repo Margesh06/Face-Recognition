@@ -48,10 +48,8 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - AWS_REGION=${AWS_REGION:-ap-south-1}
-      - FAISS_INDEX_PATH=/data/faiss_index
       - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
     volumes:
-      - faiss_data:/data
       - ./app:/app/app
     ports:
       - "8000:8000"
@@ -75,9 +73,7 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - AWS_REGION=${AWS_REGION:-ap-south-1}
-      - FAISS_INDEX_PATH=/data/faiss_index
     volumes:
-      - faiss_data:/data
       - ./app:/app/app
       - model_cache:/root/.insightface
     depends_on:
@@ -95,7 +91,7 @@ services:
               count: all
               capabilities: [gpu]
 
-  # ── Clustering workers (CPU-heavy FAISS) ─────────────────────────────────
+  # ── Clustering workers ────────────────────────────────────────────────────
   worker_cluster:
     build:
       context: .
@@ -108,9 +104,7 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - AWS_REGION=${AWS_REGION:-ap-south-1}
-      - FAISS_INDEX_PATH=/data/faiss_index
     volumes:
-      - faiss_data:/data
       - ./app:/app/app
       - model_cache:/root/.insightface
     depends_on:
@@ -152,5 +146,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
-  faiss_data:
   model_cache:

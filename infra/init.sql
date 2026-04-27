@@ -50,8 +50,9 @@ CREATE TABLE clusters (
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- lists = 200 → tuned for ~50k clusters; probes set per-query via pgvector_probes config
 CREATE INDEX idx_clusters_centroid ON clusters
-    USING ivfflat (centroid vector_cosine_ops) WITH (lists = 100);
+    USING ivfflat (centroid vector_cosine_ops) WITH (lists = 200);
 
 -- ── Faces ─────────────────────────────────────────────────────────────────────
 -- One row per detected face.
@@ -80,8 +81,7 @@ CREATE INDEX idx_faces_photo          ON faces(photo_id);
 CREATE INDEX idx_faces_event          ON faces(event_id);
 CREATE INDEX idx_faces_cluster        ON faces(cluster_id);
 CREATE INDEX idx_faces_cluster_event  ON faces(cluster_id, event_id);  -- gallery query
-CREATE INDEX idx_faces_embedding      ON faces
-    USING ivfflat (embedding vector_cosine_ops) WITH (lists = 200);
+-- Note: face-level embedding IVFFlat index removed; ANN search targets cluster centroids only.
 
 -- ── Triggers ──────────────────────────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION update_updated_at()

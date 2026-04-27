@@ -4,8 +4,8 @@ Celery tasks — simplified pipeline.
 Flow for a new event upload:
   1. extract_faces_task (per photo)      → detect faces, store embeddings
   2. cluster_and_assign_task (per event) → DBSCAN within event, assign to
-                                           global clusters, write cluster_id
-                                           on each Face row
+                                           global clusters via pgvector ANN,
+                                           write cluster_id on each Face row
 
 That's it. The cluster_id IS the person. No separate merge step.
 """
@@ -17,22 +17,19 @@ import uuid
 
 import numpy as np
 from celery import Celery
-from celery.schedules import crontab
-from sqlalchemy import select, func, update
+from sqlalchemy import select, func
 
 from app.config import get_settings
 from app.core.clustering import (
     FaceRecord,
-    GlobalClusterMatcher,
-    WithinEventCluster,
     assign_within_event_clusters,
     group_faces_within_event,
     weighted_centroid,
 )
 from app.core.face_extractor import extract_faces
-from app.core.faiss_index import get_index_manager
+from app.core.vector_search import get_vector_backend
 from app.db import get_sync_session
-from app.models import Cluster, Event, Face, Photo
+from app.models import Cluster, Face, Photo
 from app.storage.s3 import download_bytes, upload_bytes
 
 logger = logging.getLogger(__name__)
@@ -57,13 +54,6 @@ celery_app.conf.update(
     task_routes={
         "app.workers.celery_app.extract_faces_task":       {"queue": "extract"},
         "app.workers.celery_app.cluster_and_assign_task":  {"queue": "cluster"},
-        "app.workers.celery_app.rebuild_faiss_task":       {"queue": "cluster"},
-    },
-    beat_schedule={
-        "nightly-faiss-rebuild": {
-            "task": "app.workers.celery_app.rebuild_faiss_task",
-            "schedule": crontab(hour=3, minute=0),
-        },
     },
 )
 
@@ -133,11 +123,6 @@ def extract_faces_task(self, photo_id: str) -> dict:
             photo.height = result.image_height
             db.commit()
 
-        # Add embeddings to FAISS for future ANN lookups
-        if new_face_ids:
-            embs = np.vstack([e for _, e in new_face_ids]).astype(np.float32)
-            get_index_manager().add(embs, [fid for fid, _ in new_face_ids])
-
         # Check if this was the last pending photo in the event
         _maybe_trigger_clustering(str(event_id))
 
@@ -205,33 +190,38 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 else:
                     hq_records.append(rec)
 
-            # Load all existing cluster centroids into matcher
-            cluster_rows = db.execute(
-                select(Cluster.id, Cluster.centroid, Cluster.face_count)
-            ).all()
+            existing_cluster_ids = {
+                str(r.id)
+                for r in db.execute(select(Cluster.id)).all()
+            }
 
-        matcher = GlobalClusterMatcher()
-        matcher.load([
-            (str(r.id), np.array(r.centroid, dtype=np.float32))
-            for r in cluster_rows
-            if r.centroid is not None
-        ])
-
-        # ── Stage 1 & 2: HQ faces only → DBSCAN → global cluster assignment ──
-        assignments, updates = [], []
-        if hq_records:
-            within_event_groups = group_faces_within_event(hq_records)
-            assignments, updates = assign_within_event_clusters(within_event_groups, matcher)
-        else:
+            # ── Stage 1 & 2: HQ faces only → DBSCAN → pgvector cluster match ──
+            assignments, updates = [], []
             within_event_groups = []
+            if hq_records:
+                within_event_groups = group_faces_within_event(hq_records)
+                assignments, updates = assign_within_event_clusters(
+                    within_event_groups, db
+                )
 
-        existing_cluster_ids = {str(r.id) for r in cluster_rows}
+            # ── Stage 3: LQ faces → assign to nearest cluster only ───────────
+            # Never create a new cluster or update a centroid for a blurry face.
+            backend = get_vector_backend()
+            threshold = 1.0 - settings.cluster_merge_threshold
+            lq_assignments: list[tuple[str, str]] = []
+            for rec in lq_records:
+                results = backend.search_clusters(db, rec.embedding, k=1, min_similarity=threshold)
+                if results:
+                    lq_assignments.append((rec.face_id, str(results[0][0])))
+                # No match → leave cluster_id NULL (orphan LQ face)
+
+        # ── Compute which clusters are brand-new (not yet in DB) ─────────────
         new_cluster_ids = {
             upd.cluster_id for upd in updates
             if upd.cluster_id not in existing_cluster_ids
         }
 
-        # Find best representative face per new cluster (HQ only)
+        # Best representative face per new cluster (HQ only)
         best_face_per_cluster: dict[str, tuple[str, float]] = {}
         for wg in within_event_groups:
             if wg.face_ids:
@@ -242,15 +232,6 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                         prev = best_face_per_cluster.get(cid)
                         if prev is None or wg.best_score > prev[1]:
                             best_face_per_cluster[cid] = (wg.best_face_id, wg.best_score)
-
-        # ── Stage 3: LQ faces → assign to nearest existing cluster only ───────
-        # Never create a new cluster or update a centroid for a blurry face.
-        lq_assignments: list[tuple[str, str]] = []  # (face_id, cluster_id)
-        for rec in lq_records:
-            match = matcher.find_nearest(rec.embedding)
-            if match:
-                lq_assignments.append((rec.face_id, match[0]))
-            # If no match at all → leave cluster_id NULL (orphan LQ face)
 
         logger.info(
             "cluster_and_assign: event=%s  hq=%d  lq=%d  lq_assigned=%d",
@@ -329,20 +310,3 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
     except Exception as exc:
         logger.exception("cluster_and_assign_task failed event=%s", event_id)
         raise self.retry(exc=exc)
-
-
-# ── Task 3: Nightly FAISS rebuild ─────────────────────────────────────────────
-
-@celery_app.task(name="app.workers.celery_app.rebuild_faiss_task")
-def rebuild_faiss_task() -> dict:
-    logger.info("Starting nightly FAISS rebuild...")
-    with get_sync_session() as db:
-        rows = db.execute(select(Face.id, Face.embedding)).all()
-
-    if not rows:
-        return {"rebuilt": False}
-
-    face_ids = [str(r.id) for r in rows]
-    embeddings = np.vstack([np.array(r.embedding, dtype=np.float32) for r in rows])
-    get_index_manager().force_rebuild(embeddings, face_ids)
-    return {"rebuilt": True, "face_count": len(face_ids)}

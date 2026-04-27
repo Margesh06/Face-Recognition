@@ -35,11 +35,9 @@ class Settings(BaseSettings):
     # Set to 0 to disable a filter.
     face_min_blur_score: float = 50.0    # Laplacian variance; blurry faces score low
 
-    # FAISS
-    faiss_index_path: str = "/data/faiss_index"
-    faiss_nlist: int = 256        # IVF lists; ~sqrt(N) for N=800k → 896, use 256-1024
-    faiss_nprobe: int = 32        # search this many lists
-    faiss_rebuild_threshold: int = 50_000  # rebuild index after this many new embeddings
+    # pgvector
+    # probes / lists ≈ 5-10% gives ~95% recall; raise for more accuracy at cost of speed
+    pgvector_probes: int = 10     # IVFFlat probes for cluster centroid search (lists=200)
 
     # Clustering
     # DBSCAN: eps = cosine distance threshold (0 = identical, 1 = orthogonal)

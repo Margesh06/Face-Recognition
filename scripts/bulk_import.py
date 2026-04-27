@@ -18,9 +18,8 @@ Or for S3-hosted photos already in a bucket (just register + queue):
 Strategy:
   - Split 8L photos into batches of --batch-size
   - For each batch, create Photo DB rows and queue extract_faces_task
-  - FAISS is updated incrementally by each worker
-  - After all photos processed, run a full rebuild for optimal IVF structure
-  - Then run clustering: cluster_event_task → merge_persons_task
+  - After all photos processed clustering auto-triggers via cluster_and_assign_task
+  - Cross-event person matching uses pgvector ANN on cluster centroids
 """
 
 from __future__ import annotations
@@ -47,9 +46,8 @@ from app.db import get_sync_session
 from app.models import Event, Photo
 from app.storage.s3 import upload_bytes, _s3_client
 from app.workers.celery_app import (
-    cluster_event_task,
+    cluster_and_assign_task,
     extract_faces_task,
-    rebuild_faiss_task,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -215,7 +213,7 @@ def main() -> None:
         logger.info(
             "Clustering will auto-trigger once all workers finish extraction.\n"
             "You can also force it now:\n"
-            "  celery -A app.workers.celery_app call cluster_event_task --args='[\"%s\"]'",
+            "  celery -A app.workers.celery_app call cluster_and_assign_task --args='[\"%s\"]'",
             event_id,
         )
 

@@ -1,15 +1,9 @@
 """
 Clustering engine — simplified.
 
-One pass: for each new face embedding, search the FAISS index for the nearest
-existing cluster centroid. If close enough → assign to that cluster. Otherwise
-create a new cluster.
-
-This is the "online" algorithm: works for both initial bulk import and
-incremental event uploads without a separate merge step.
-
-For a full event batch we also run DBSCAN within the event first, then assign
-each within-event cluster to a global cluster. This two-level approach means:
+For a full event batch we run DBSCAN within the event first, then assign
+each within-event cluster to a global cluster via pgvector ANN search. This
+two-level approach means:
   - Within-event: DBSCAN produces tight groups quickly (small N)
   - Cross-event:  centroid similarity assigns to the right global cluster
 
@@ -21,13 +15,15 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
+from sqlalchemy.orm import Session
 from sklearn.cluster import DBSCAN
 
 from app.config import get_settings
+from app.core.vector_search import get_vector_backend
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -124,62 +120,48 @@ def group_faces_within_event(faces: list[FaceRecord]) -> list[WithinEventCluster
 
 # ── Global cluster assignment ─────────────────────────────────────────────────
 
-class GlobalClusterMatcher:
-    """
-    Holds all existing cluster centroids in memory for fast cosine matching.
-    Loaded once per Celery task run; updated as new clusters are created.
-    """
-
-    def __init__(self) -> None:
-        self._ids: list[str] = []
-        self._centroids: list[np.ndarray] = []
-
-    def load(self, pairs: list[tuple[str, np.ndarray]]) -> None:
-        self._ids = [p for p, _ in pairs]
-        self._centroids = [c for _, c in pairs]
-
-    def find_nearest(self, query: np.ndarray) -> Optional[tuple[str, float]]:
-        """
-        Returns (cluster_id, cosine_similarity) of best matching cluster,
-        or None if similarity is below the merge threshold.
-        """
-        if not self._centroids:
-            return None
-        mat = np.vstack(self._centroids)      # (N, 512)
-        sims = mat @ query                     # cosine (both normalised)
-        best = int(np.argmax(sims))
-        sim = float(sims[best])
-        if sim >= (1.0 - settings.cluster_merge_threshold):
-            return self._ids[best], sim
-        return None
-
-    def add(self, cluster_id: str, centroid: np.ndarray) -> None:
-        self._ids.append(cluster_id)
-        self._centroids.append(centroid)
-
-    def update(self, cluster_id: str, new_centroid: np.ndarray) -> None:
-        for i, cid in enumerate(self._ids):
-            if cid == cluster_id:
-                self._centroids[i] = new_centroid
-                return
-
-
 def assign_within_event_clusters(
     within_event_clusters: list[WithinEventCluster],
-    matcher: GlobalClusterMatcher,
+    session: Session,
 ) -> tuple[list[ClusterAssignment], list[ClusterUpdate]]:
     """
     Match each within-event group to an existing global cluster or create new.
+
+    Uses pgvector ANN search on clusters.centroid — no in-memory centroid store.
+    New clusters created within this batch are held in `pending` so they can be
+    matched by subsequent groups in the same event before the DB flush.
 
     Returns:
       assignments — face_id → cluster_id mappings to write to DB
       updates     — centroid/count deltas to apply to Cluster rows
     """
+    backend = get_vector_backend()
+    threshold = 1.0 - settings.cluster_merge_threshold
+
+    # Clusters created in this batch (not yet in DB): centroid kept in RAM
+    # so intra-event groups can match each other without a DB round-trip.
+    pending: dict[str, np.ndarray] = {}  # cluster_id → centroid
+
     assignments: list[ClusterAssignment] = []
     updates: list[ClusterUpdate] = []
 
     for wc in within_event_clusters:
-        match = matcher.find_nearest(wc.centroid)
+        # 1. Check pending (same-batch) clusters first (brute-force, small N)
+        match: Optional[tuple[str, float]] = None
+        if pending:
+            mat = np.vstack(list(pending.values()))
+            ids = list(pending.keys())
+            sims = mat @ wc.centroid
+            best = int(np.argmax(sims))
+            if float(sims[best]) >= threshold:
+                match = (ids[best], float(sims[best]))
+
+        # 2. Fall back to pgvector ANN on persisted clusters
+        if match is None:
+            results = backend.search_clusters(session, wc.centroid, k=1, min_similarity=threshold)
+            if results:
+                cid, sim = results[0]
+                match = (str(cid), sim)
 
         if match:
             cluster_id, sim = match
@@ -188,7 +170,7 @@ def assign_within_event_clusters(
             cluster_id = str(uuid.uuid4())
             sim = 1.0
             is_new = True
-            matcher.add(cluster_id, wc.centroid)
+            pending[cluster_id] = wc.centroid
 
         for face_id in wc.face_ids:
             assignments.append(ClusterAssignment(
@@ -205,8 +187,9 @@ def assign_within_event_clusters(
             new_event_id=None,   # caller fills this in
         ))
 
-        # Update in-place for next iteration in same batch
-        matcher.update(cluster_id, wc.centroid)
+        # Update pending centroid for next iteration in same batch
+        if cluster_id in pending:
+            pending[cluster_id] = wc.centroid
 
     return assignments, updates
 
