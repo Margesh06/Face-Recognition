@@ -55,6 +55,8 @@ class DetectedFace:
     age_estimate: Optional[float] = None
     gender_estimate: Optional[str] = None
     face_crop_bytes: Optional[bytes] = None  # JPEG thumbnail of the face crop
+    is_low_quality: bool = False             # blurry — stored but excluded from clustering/centroid
+    blur_score: float = 0.0
 
 
 @dataclass
@@ -103,6 +105,23 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
             rel_w = (x2 - x1) / w
             rel_h = (y2 - y1) / h
 
+            # ── Quality filters ───────────────────────────────────────────
+            # Crop for quality checks (no margin yet)
+            qx1, qy1 = max(0, int(x1)), max(0, int(y1))
+            qx2, qy2 = min(w, int(x2)), min(h, int(y2))
+            face_crop_raw = img[qy1:qy2, qx1:qx2]
+
+            if face_crop_raw.size == 0:
+                continue
+
+            # Blur check — low score = blurry; mark as low_quality instead of rejecting
+            gray = cv2.cvtColor(face_crop_raw, cv2.COLOR_BGR2GRAY)
+            blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            is_low_quality = settings.face_min_blur_score > 0 and blur_score < settings.face_min_blur_score
+            if is_low_quality:
+                logger.debug("Low-quality face (blur=%.1f): will store but skip clustering", blur_score)
+            # ─────────────────────────────────────────────────────────────
+
             # L2-normalise embedding for cosine similarity via dot product
             emb = face.normed_embedding.astype(np.float32)
 
@@ -126,6 +145,8 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                 age_estimate=age,
                 gender_estimate=gender,
                 face_crop_bytes=bytes(crop_bytes),
+                is_low_quality=is_low_quality,
+                blur_score=blur_score,
             ))
 
         logger.info("photo=%s  found=%d  accepted=%d", photo_id, len(raw_faces), len(detected))

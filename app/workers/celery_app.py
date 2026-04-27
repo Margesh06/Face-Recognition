@@ -120,6 +120,7 @@ def extract_faces_task(self, photo_id: str) -> dict:
                     bbox_h=det.bbox[3],
                     detection_score=det.detection_score,
                     embedding=det.embedding.tolist(),
+                    is_low_quality=det.is_low_quality,
                     age_estimate=det.age_estimate,
                     gender_estimate=det.gender_estimate,
                 )
@@ -180,7 +181,7 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
     try:
         with get_sync_session() as db:
             rows = db.execute(
-                select(Face.id, Face.embedding, Face.detection_score)
+                select(Face.id, Face.embedding, Face.detection_score, Face.is_low_quality)
                 .where(Face.event_id == uuid.UUID(event_id))
                 .where(Face.cluster_id.is_(None))
             ).all()
@@ -189,14 +190,20 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 logger.info("No unassigned faces for event %s", event_id)
                 return {"event_id": event_id, "assigned": 0}
 
-            face_records = [
-                FaceRecord(
+            # Split into high-quality (used for clustering + centroid) and
+            # low-quality (assigned to nearest cluster only, never create/update)
+            hq_records = []
+            lq_records = []
+            for r in rows:
+                rec = FaceRecord(
                     face_id=str(r.id),
                     embedding=np.array(r.embedding, dtype=np.float32),
                     detection_score=float(r.detection_score),
                 )
-                for r in rows
-            ]
+                if r.is_low_quality:
+                    lq_records.append(rec)
+                else:
+                    hq_records.append(rec)
 
             # Load all existing cluster centroids into matcher
             cluster_rows = db.execute(
@@ -209,25 +216,24 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
             for r in cluster_rows
             if r.centroid is not None
         ])
-        existing_counts = {str(r.id): r.face_count for r in cluster_rows}
 
-        # Stage 1: within-event grouping
-        within_event_groups = group_faces_within_event(face_records)
+        # ── Stage 1 & 2: HQ faces only → DBSCAN → global cluster assignment ──
+        assignments, updates = [], []
+        if hq_records:
+            within_event_groups = group_faces_within_event(hq_records)
+            assignments, updates = assign_within_event_clusters(within_event_groups, matcher)
+        else:
+            within_event_groups = []
 
-        # Stage 2: assign to global clusters
-        assignments, updates = assign_within_event_clusters(within_event_groups, matcher)
-
-        # Collect which cluster_ids are new vs existing
         existing_cluster_ids = {str(r.id) for r in cluster_rows}
         new_cluster_ids = {
             upd.cluster_id for upd in updates
             if upd.cluster_id not in existing_cluster_ids
         }
 
-        # Find best representative face per cluster (for new clusters only)
+        # Find best representative face per new cluster (HQ only)
         best_face_per_cluster: dict[str, tuple[str, float]] = {}
         for wg in within_event_groups:
-            # figure out which cluster this group was assigned to
             if wg.face_ids:
                 assign = next((a for a in assignments if a.face_id == wg.face_ids[0]), None)
                 if assign:
@@ -236,6 +242,20 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                         prev = best_face_per_cluster.get(cid)
                         if prev is None or wg.best_score > prev[1]:
                             best_face_per_cluster[cid] = (wg.best_face_id, wg.best_score)
+
+        # ── Stage 3: LQ faces → assign to nearest existing cluster only ───────
+        # Never create a new cluster or update a centroid for a blurry face.
+        lq_assignments: list[tuple[str, str]] = []  # (face_id, cluster_id)
+        for rec in lq_records:
+            match = matcher.find_nearest(rec.embedding)
+            if match:
+                lq_assignments.append((rec.face_id, match[0]))
+            # If no match at all → leave cluster_id NULL (orphan LQ face)
+
+        logger.info(
+            "cluster_and_assign: event=%s  hq=%d  lq=%d  lq_assigned=%d",
+            event_id, len(hq_records), len(lq_records), len(lq_assignments),
+        )
 
         with get_sync_session() as db:
             # Create new Cluster rows FIRST (FK must exist before faces reference it)
@@ -252,7 +272,7 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                     representative_s3_key=rep_key,
                 ))
 
-            # Update existing Cluster rows (weighted centroid + counts)
+            # Update existing Cluster rows (weighted centroid + counts) — HQ only
             for upd in updates:
                 if upd.cluster_id in existing_cluster_ids:
                     existing = db.get(Cluster, uuid.UUID(upd.cluster_id))
@@ -264,39 +284,44 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                             upd.new_face_count,
                         ).tolist()
                         existing.face_count += upd.new_face_count
-                        # Check if this event is new for this cluster
                         seen_in_event = db.scalar(
                             select(func.count(Face.id))
                             .where(Face.cluster_id == uuid.UUID(upd.cluster_id))
                             .where(Face.event_id == uuid.UUID(event_id))
                         )
-                        if seen_in_event == upd.new_face_count:  # only new faces counted
+                        if seen_in_event == upd.new_face_count:
                             existing.event_count += 1
 
-            # Flush so all Cluster rows are visible, then assign cluster_id on Face rows
+            # Flush so all Cluster rows exist before face FK assignments
             db.flush()
 
-            cluster_to_faces: dict[str, list[str]] = {}
+            # Assign HQ faces
+            cluster_to_hq_faces: dict[str, list[str]] = {}
             for a in assignments:
-                cluster_to_faces.setdefault(a.cluster_id, []).append(a.face_id)
-
-            for cluster_id, face_ids in cluster_to_faces.items():
+                cluster_to_hq_faces.setdefault(a.cluster_id, []).append(a.face_id)
+            for cluster_id, face_ids in cluster_to_hq_faces.items():
                 db.execute(
                     Face.__table__.update()
                     .where(Face.id.in_([uuid.UUID(fid) for fid in face_ids]))
                     .values(cluster_id=uuid.UUID(cluster_id))
                 )
 
+            # Assign LQ faces (no centroid update)
+            for face_id, cluster_id in lq_assignments:
+                db.execute(
+                    Face.__table__.update()
+                    .where(Face.id == uuid.UUID(face_id))
+                    .values(cluster_id=uuid.UUID(cluster_id))
+                )
+
             db.commit()
 
-        logger.info(
-            "cluster_and_assign: event=%s  faces=%d  new_clusters=%d  matched_clusters=%d",
-            event_id, len(assignments), len(new_cluster_ids),
-            len(updates) - len(new_cluster_ids),
-        )
+        total_assigned = len(assignments) + len(lq_assignments)
         return {
             "event_id": event_id,
-            "assigned": len(assignments),
+            "assigned": total_assigned,
+            "hq_assigned": len(assignments),
+            "lq_assigned": len(lq_assignments),
             "new_clusters": len(new_cluster_ids),
             "matched_clusters": len(updates) - len(new_cluster_ids),
         }

@@ -70,6 +70,7 @@ CREATE TABLE faces (
     bbox_h          FLOAT NOT NULL,
     detection_score FLOAT NOT NULL,
     embedding       vector(512) NOT NULL,
+    is_low_quality  BOOLEAN NOT NULL DEFAULT FALSE,
     age_estimate    FLOAT,
     gender_estimate TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()

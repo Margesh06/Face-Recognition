@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     face_detection_min_score: float = 0.70
     face_embed_dim: int = 512
 
+    # Face quality filters (applied after detection, before saving to DB)
+    # Set to 0 to disable a filter.
+    face_min_blur_score: float = 50.0    # Laplacian variance; blurry faces score low
+
     # FAISS
     faiss_index_path: str = "/data/faiss_index"
     faiss_nlist: int = 256        # IVF lists; ~sqrt(N) for N=800k → 896, use 256-1024
