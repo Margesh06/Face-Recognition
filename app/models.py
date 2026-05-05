@@ -88,6 +88,8 @@ class Face(Base):
     detection_score = Column(Float, nullable=False)
     embedding       = Column(Vector(512), nullable=False)
     is_low_quality  = Column(Boolean, nullable=False, default=False)
+    blur_score      = Column(Float)   # Laplacian variance; NULL = extracted before this column was added
+    brightness      = Column(Float)   # mean grayscale pixel value; NULL = same
     age_estimate    = Column(Float)
     gender_estimate = Column(String)
     created_at      = Column(DateTime(timezone=True), server_default=func.now())

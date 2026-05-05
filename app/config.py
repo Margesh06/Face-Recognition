@@ -28,12 +28,15 @@ class Settings(BaseSettings):
     # InsightFace / ArcFace
     insightface_model: str = "buffalo_l"   # buffalo_l = ArcFace R100, best quality
     insightface_ctx_id: int = 0            # -1 = CPU, 0 = GPU:0
-    face_detection_min_score: float = 0.70
+    insightface_det_size: int = 640        # bump to 1280 for large group shots with small faces
+    face_detection_min_score: float = 0.65 # raised — fewer false positives on dark/partial faces
     face_embed_dim: int = 512
 
     # Face quality filters (applied after detection, before saving to DB)
     # Set to 0 to disable a filter.
-    face_min_blur_score: float = 50.0    # Laplacian variance; blurry faces score low
+    face_min_blur_score: float = 80.0    # Laplacian variance; 80 rejects blurry crops without over-filtering runners
+    face_min_brightness: float = 55.0    # mean grayscale pixel value; rejects dark/night detections
+    face_min_size_px: int = 60           # minimum face crop dimension (px); rejects tiny detections
 
     # pgvector
     # probes / lists ≈ 5-10% gives ~95% recall; raise for more accuracy at cost of speed
@@ -41,9 +44,9 @@ class Settings(BaseSettings):
 
     # Clustering
     # DBSCAN: eps = cosine distance threshold (0 = identical, 1 = orthogonal)
-    dbscan_eps: float = 0.50       # (0.35)faces within this distance are in same cluster
+    dbscan_eps: float = 0.60       # 0.60 covers profile/frontal ArcFace distance (0.55–0.65 range)
     dbscan_min_samples: int = 1    # 1 = every face forms a cluster (no noise label)
-    cluster_merge_threshold: float = 0.45  # (0.30) for cross-event person merging
+    cluster_merge_threshold: float = 0.50  # raised from 0.45 — catches same-person LQ/cross-event splits
 
     # API
     secret_key: str = "change-me-in-production"

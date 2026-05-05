@@ -38,9 +38,8 @@ def get_face_app() -> FaceAnalysis:
             name=settings.insightface_model,
             providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
         )
-        # det_size=(640,640) covers most event photos well; bump to (1280,1280) for
-        # group shots where people are small.
-        _face_app.prepare(ctx_id=settings.insightface_ctx_id, det_size=(640, 640))
+        s = settings.insightface_det_size
+        _face_app.prepare(ctx_id=settings.insightface_ctx_id, det_size=(s, s))
         logger.info("InsightFace model ready.")
     return _face_app
 
@@ -55,8 +54,9 @@ class DetectedFace:
     age_estimate: Optional[float] = None
     gender_estimate: Optional[str] = None
     face_crop_bytes: Optional[bytes] = None  # JPEG thumbnail of the face crop
-    is_low_quality: bool = False             # blurry — stored but excluded from clustering/centroid
+    is_low_quality: bool = False             # blurry/dark — stored but excluded from clustering/centroid
     blur_score: float = 0.0
+    brightness: float = 0.0
 
 
 @dataclass
@@ -106,6 +106,15 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
             rel_h = (y2 - y1) / h
 
             # ── Quality filters ───────────────────────────────────────────
+            # Minimum face size — skip tiny detections (background clutter)
+            face_w_px = x2 - x1
+            face_h_px = y2 - y1
+            if settings.face_min_size_px > 0 and (
+                face_w_px < settings.face_min_size_px or face_h_px < settings.face_min_size_px
+            ):
+                logger.debug("Skipping tiny face (%.0fx%.0f px)", face_w_px, face_h_px)
+                continue
+
             # Crop for quality checks (no margin yet)
             qx1, qy1 = max(0, int(x1)), max(0, int(y1))
             qx2, qy2 = min(w, int(x2)), min(h, int(y2))
@@ -114,12 +123,19 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
             if face_crop_raw.size == 0:
                 continue
 
-            # Blur check — low score = blurry; mark as low_quality instead of rejecting
+            # Quality checks: blur + brightness
             gray = cv2.cvtColor(face_crop_raw, cv2.COLOR_BGR2GRAY)
             blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            is_low_quality = settings.face_min_blur_score > 0 and blur_score < settings.face_min_blur_score
+            brightness = float(cv2.mean(gray)[0])
+            is_low_quality = (
+                (settings.face_min_blur_score > 0 and blur_score < settings.face_min_blur_score)
+                or (settings.face_min_brightness > 0 and brightness < settings.face_min_brightness)
+            )
             if is_low_quality:
-                logger.debug("Low-quality face (blur=%.1f): will store but skip clustering", blur_score)
+                logger.debug(
+                    "Low-quality face (blur=%.1f, brightness=%.1f): will store but skip clustering",
+                    blur_score, brightness,
+                )
             # ─────────────────────────────────────────────────────────────
 
             # L2-normalise embedding for cosine similarity via dot product
@@ -147,6 +163,7 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                 face_crop_bytes=bytes(crop_bytes),
                 is_low_quality=is_low_quality,
                 blur_score=blur_score,
+                brightness=brightness,
             ))
 
         logger.info("photo=%s  found=%d  accepted=%d", photo_id, len(raw_faces), len(detected))

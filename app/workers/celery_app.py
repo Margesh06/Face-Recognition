@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from typing import Optional
 
 import numpy as np
 from celery import Celery
@@ -111,6 +112,8 @@ def extract_faces_task(self, photo_id: str) -> dict:
                     detection_score=det.detection_score,
                     embedding=det.embedding.tolist(),
                     is_low_quality=det.is_low_quality,
+                    blur_score=det.blur_score,
+                    brightness=det.brightness,
                     age_estimate=det.age_estimate,
                     gender_estimate=det.gender_estimate,
                 )
@@ -166,9 +169,25 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
     try:
         with get_sync_session() as db:
             rows = db.execute(
-                select(Face.id, Face.embedding, Face.detection_score, Face.is_low_quality)
+                select(
+                    Face.id, Face.embedding, Face.detection_score,
+                    Face.is_low_quality, Face.blur_score, Face.brightness,
+                )
                 .where(Face.event_id == uuid.UUID(event_id))
                 .where(Face.cluster_id.is_(None))
+                .where(Face.detection_score >= settings.face_detection_min_score)
+                # LQ faces always pass blur/brightness so Stage 3/4 can assign them.
+                # NULL = extracted before these columns existed → include (backward compat).
+                .where(
+                    Face.is_low_quality |
+                    (Face.blur_score.is_(None)) |
+                    (Face.blur_score >= settings.face_min_blur_score)
+                )
+                .where(
+                    Face.is_low_quality |
+                    (Face.brightness.is_(None)) |
+                    (Face.brightness >= settings.face_min_brightness)
+                )
             ).all()
 
             if not rows:
@@ -176,16 +195,35 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 return {"event_id": event_id, "assigned": 0}
 
             # Split into high-quality (used for clustering + centroid) and
-            # low-quality (assigned to nearest cluster only, never create/update)
+            # low-quality (assigned to nearest cluster only, never create/update).
+            # Re-evaluate using stored blur_score/brightness against current thresholds
+            # so config changes take effect without re-extraction.
+            # Absolute junk floors — skip entirely, never form any cluster.
+            # Values below these are pitch-black or near-uniform (lights, dark blobs).
+            _JUNK_MIN_BRIGHTNESS = 15.0
+            _JUNK_MIN_BLUR       = 5.0
+
             hq_records = []
             lq_records = []
             for r in rows:
+                # Hard skip absolute junk regardless of is_low_quality flag
+                if (r.brightness is not None and r.brightness < _JUNK_MIN_BRIGHTNESS) or \
+                   (r.blur_score  is not None and r.blur_score  < _JUNK_MIN_BLUR):
+                    continue
+
                 rec = FaceRecord(
                     face_id=str(r.id),
                     embedding=np.array(r.embedding, dtype=np.float32),
                     detection_score=float(r.detection_score),
                 )
-                if r.is_low_quality:
+                is_lq = (
+                    r.is_low_quality
+                    or (r.blur_score is not None
+                        and r.blur_score < settings.face_min_blur_score)
+                    or (r.brightness is not None
+                        and r.brightness < settings.face_min_brightness)
+                )
+                if is_lq:
                     lq_records.append(rec)
                 else:
                     hq_records.append(rec)
@@ -205,23 +243,84 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 )
 
             # ── Stage 3: LQ faces → assign to nearest cluster only ───────────
-            # Never create a new cluster or update a centroid for a blurry face.
+            # Never update a centroid for a blurry face; create new cluster only
+            # as a last resort in Stage 4 below.
+            #
+            # KEY: new HQ clusters from Stage 1/2 are not in pgvector yet (uncommitted).
+            # Check them in-memory first so an LQ face of the same person doesn't
+            # miss its HQ cluster and create a duplicate in Stage 4.
             backend = get_vector_backend()
             threshold = 1.0 - settings.cluster_merge_threshold
+
+            new_hq_centroids: dict[str, np.ndarray] = {
+                upd.cluster_id: upd.new_centroid
+                for upd in updates
+                if upd.cluster_id not in existing_cluster_ids
+            }
+
             lq_assignments: list[tuple[str, str]] = []
+            lq_matched_ids: set[str] = set()
             for rec in lq_records:
-                results = backend.search_clusters(db, rec.embedding, k=1, min_similarity=threshold)
-                if results:
-                    lq_assignments.append((rec.face_id, str(results[0][0])))
-                # No match → leave cluster_id NULL (orphan LQ face)
+                match: Optional[tuple[str, float]] = None
+
+                # 1. Check new HQ clusters created this run (not yet in pgvector)
+                if new_hq_centroids:
+                    ids = list(new_hq_centroids.keys())
+                    mat = np.vstack(list(new_hq_centroids.values()))
+                    sims = mat @ rec.embedding
+                    best = int(np.argmax(sims))
+                    if float(sims[best]) >= threshold:
+                        match = (ids[best], float(sims[best]))
+
+                # 2. Fall back to pgvector for clusters from previous events
+                if match is None:
+                    results = backend.search_clusters(db, rec.embedding, k=1, min_similarity=threshold)
+                    if results:
+                        match = (str(results[0][0]), results[0][1])
+
+                if match:
+                    lq_assignments.append((rec.face_id, match[0]))
+                    lq_matched_ids.add(rec.face_id)
+
+            # ── Stage 4: Unmatched LQ faces → cluster and create new groups ──
+            # Handles people who only appear in blurry/angled shots in this event.
+            # We create new clusters for them but never update existing centroids
+            # with LQ embeddings.
+            # Only high-confidence LQ faces are eligible for Stage 4 cluster creation.
+            # Background runners in dim/blurry conditions score 0.70–0.74;
+            # clearly visible people score 0.75+.
+            _STAGE4_MIN_SCORE = 0.75
+            lq_unmatched = [
+                rec for rec in lq_records
+                if rec.face_id not in lq_matched_ids
+                and rec.detection_score >= _STAGE4_MIN_SCORE
+            ]
+            lq_within_groups, lq_new_assignments, lq_new_updates = [], [], []
+            if lq_unmatched:
+                logger.info(
+                    "Stage 4: %d unmatched LQ faces pass score gate (min=%.2f)",
+                    len(lq_unmatched), _STAGE4_MIN_SCORE,
+                )
+                lq_within_groups = group_faces_within_event(lq_unmatched)
+                lq_new_assignments, lq_new_updates = assign_within_event_clusters(lq_within_groups, db)
+                # Only create new clusters from LQ — skip existing-cluster updates
+                lq_new_updates = [
+                    u for u in lq_new_updates
+                    if u.cluster_id not in existing_cluster_ids
+                ]
+                lq_new_cluster_ids_from_stage4 = {u.cluster_id for u in lq_new_updates}
+                lq_new_assignments = [
+                    a for a in lq_new_assignments
+                    if a.cluster_id in lq_new_cluster_ids_from_stage4
+                ]
 
         # ── Compute which clusters are brand-new (not yet in DB) ─────────────
         new_cluster_ids = {
             upd.cluster_id for upd in updates
             if upd.cluster_id not in existing_cluster_ids
-        }
+        } | {u.cluster_id for u in lq_new_updates}
 
-        # Best representative face per new cluster (HQ only)
+        # Best representative face per new cluster (HQ preferred; LQ as fallback)
         best_face_per_cluster: dict[str, tuple[str, float]] = {}
         for wg in within_event_groups:
             if wg.face_ids:
@@ -232,15 +331,26 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                         prev = best_face_per_cluster.get(cid)
                         if prev is None or wg.best_score > prev[1]:
                             best_face_per_cluster[cid] = (wg.best_face_id, wg.best_score)
+        for wg in lq_within_groups:
+            if wg.face_ids:
+                assign = next((a for a in lq_new_assignments if a.face_id == wg.face_ids[0]), None)
+                if assign:
+                    cid = assign.cluster_id
+                    if cid in new_cluster_ids and cid not in best_face_per_cluster:
+                        best_face_per_cluster[cid] = (wg.best_face_id, wg.best_score)
 
         logger.info(
-            "cluster_and_assign: event=%s  hq=%d  lq=%d  lq_assigned=%d",
-            event_id, len(hq_records), len(lq_records), len(lq_assignments),
+            "cluster_and_assign: event=%s  hq=%d  lq=%d  lq_assigned=%d  lq_new_clusters=%d",
+            event_id, len(hq_records), len(lq_records), len(lq_assignments), len(lq_new_updates),
         )
 
         with get_sync_session() as db:
-            # Create new Cluster rows FIRST (FK must exist before faces reference it)
-            for cluster_id in new_cluster_ids:
+            # Create new HQ Cluster rows FIRST (FK must exist before faces reference it)
+            hq_new_cluster_ids = {
+                upd.cluster_id for upd in updates
+                if upd.cluster_id not in existing_cluster_ids
+            }
+            for cluster_id in hq_new_cluster_ids:
                 upd = next(u for u in updates if u.cluster_id == cluster_id)
                 best_face_id = best_face_per_cluster.get(cluster_id, (None, 0))[0]
                 rep_key = f"faces/{event_id}/{best_face_id}.jpg" if best_face_id else None
@@ -287,7 +397,7 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                     .values(cluster_id=uuid.UUID(cluster_id))
                 )
 
-            # Assign LQ faces (no centroid update)
+            # Assign LQ faces matched to existing clusters (no centroid update)
             for face_id, cluster_id in lq_assignments:
                 db.execute(
                     Face.__table__.update()
@@ -295,16 +405,42 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                     .values(cluster_id=uuid.UUID(cluster_id))
                 )
 
+            # Create Stage 4 new clusters (LQ-only groups, no existing cluster matched)
+            for upd in lq_new_updates:
+                best_face_id = best_face_per_cluster.get(upd.cluster_id, (None, 0))[0]
+                rep_key = f"faces/{event_id}/{best_face_id}.jpg" if best_face_id else None
+                db.add(Cluster(
+                    id=uuid.UUID(upd.cluster_id),
+                    centroid=upd.new_centroid.tolist(),
+                    face_count=upd.new_face_count,
+                    event_count=1,
+                    representative_s3_key=rep_key,
+                ))
+
+            db.flush()
+
+            # Assign Stage 4 LQ faces to their new clusters
+            cluster_to_lq_new_faces: dict[str, list[str]] = {}
+            for a in lq_new_assignments:
+                cluster_to_lq_new_faces.setdefault(a.cluster_id, []).append(a.face_id)
+            for cluster_id, face_ids in cluster_to_lq_new_faces.items():
+                db.execute(
+                    Face.__table__.update()
+                    .where(Face.id.in_([uuid.UUID(fid) for fid in face_ids]))
+                    .values(cluster_id=uuid.UUID(cluster_id))
+                )
+
             db.commit()
 
-        total_assigned = len(assignments) + len(lq_assignments)
+        total_assigned = len(assignments) + len(lq_assignments) + len(lq_new_assignments)
         return {
             "event_id": event_id,
             "assigned": total_assigned,
             "hq_assigned": len(assignments),
             "lq_assigned": len(lq_assignments),
+            "lq_new_clusters": len(lq_new_updates),
             "new_clusters": len(new_cluster_ids),
-            "matched_clusters": len(updates) - len(new_cluster_ids),
+            "matched_clusters": len(updates) - (len(new_cluster_ids) - len(lq_new_updates)),
         }
 
     except Exception as exc:
