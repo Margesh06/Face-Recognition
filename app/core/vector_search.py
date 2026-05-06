@@ -1,13 +1,15 @@
 """
 Vector search abstraction — swap backend without touching clustering logic.
 
-Current backend: pgvector IVFFlat on clusters.centroid (cosine distance).
+Current backend: pgvector HNSW on clusters.centroid (cosine distance).
+Fallback: IVFFlat (probes-based) for older deployments.
 Future backends: FAISS, Milvus — implement the same protocol.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -31,21 +33,33 @@ class VectorSearchBackend(Protocol):
         """Return up to k (cluster_id, cosine_similarity) pairs above threshold."""
         ...
 
+    def search_clusters_batch(
+        self,
+        session: Session,
+        queries: np.ndarray,     # (Q, 512) float32, L2-normalised
+        k: int,
+        min_similarity: float,
+    ) -> list[list[tuple[uuid.UUID, float]]]:
+        """Batch top-k search for Q query vectors. Returns list of Q result lists."""
+        ...
+
 
 class PgvectorClusterSearch:
     """
-    Queries clusters.centroid via pgvector IVFFlat (cosine distance).
+    Queries clusters.centroid via pgvector HNSW (cosine distance).
 
     The vector literal is embedded directly in the SQL string (safe: only float
     digits, brackets, commas). This avoids psycopg2 text-parameter OID issues
     where CAST(:param AS vector) may fail to resolve the type correctly.
 
-    SET ivfflat.probes is session-scoped (not LOCAL) so it applies reliably
-    regardless of whether the caller has an explicit transaction block.
+    SET hnsw.ef_search is session-scoped so it applies reliably regardless of
+    whether the caller has an explicit transaction block.
+    For deployments still using IVFFlat, pgvector_probes is used as fallback.
     """
 
-    def __init__(self, probes: int) -> None:
+    def __init__(self, probes: int, ef_search: int) -> None:
         self.probes = probes
+        self.ef_search = ef_search
 
     def search_clusters(
         self,
@@ -57,9 +71,8 @@ class PgvectorClusterSearch:
         # Format: [v1,v2,...] — only digits/brackets/commas/dots/minus, no injection risk
         vec_str = "[" + ",".join(f"{v:.8f}" for v in query.tolist()) + "]"
 
-        # Embed the vector literal directly — pgvector parses '[f,f,...]'::vector natively.
-        # SET ivfflat.probes is session-scoped GUC; must be a separate execute call
-        # (multi-statement text() blocks are not reliably supported by psycopg2).
+        # Set both HNSW and IVFFlat GUCs — whichever index exists will use the right one.
+        session.execute(text(f"SET hnsw.ef_search = {self.ef_search}"))
         session.execute(text(f"SET ivfflat.probes = {self.probes}"))
         rows = session.execute(
             text(f"""
@@ -77,6 +90,63 @@ class PgvectorClusterSearch:
             if float(row.similarity) >= min_similarity
         ]
 
+    def search_clusters_batch(
+        self,
+        session: Session,
+        queries: np.ndarray,
+        k: int,
+        min_similarity: float,
+    ) -> list[list[tuple[uuid.UUID, float]]]:
+        """
+        Batch top-k search using LATERAL joins — one DB round-trip per 200 queries
+        instead of one per query. Reduces 50K individual calls to ~250 batch calls.
+        """
+        _BATCH_CHUNK = 200
+        all_results: list[list[tuple[uuid.UUID, float]]] = []
+
+        session.execute(text(f"SET hnsw.ef_search = {self.ef_search}"))
+        session.execute(text(f"SET ivfflat.probes = {self.probes}"))
+
+        for start in range(0, len(queries), _BATCH_CHUNK):
+            chunk = queries[start:start + _BATCH_CHUNK]
+
+            # Build VALUES clause: (row_idx, '[v1,v2,...]'::vector)
+            # Vector literals contain only digits/brackets/commas/dots/minus — no injection risk.
+            values_parts = []
+            for i, vec in enumerate(chunk):
+                vec_str = "[" + ",".join(f"{v:.6f}" for v in vec.tolist()) + "]"
+                values_parts.append(f"({i}, '{vec_str}'::vector)")
+            values_sql = ", ".join(values_parts)
+
+            rows = session.execute(
+                text(f"""
+                    WITH queries(idx, vec) AS (VALUES {values_sql})
+                    SELECT q.idx,
+                           c.id,
+                           1.0 - (c.centroid <=> q.vec) AS similarity
+                    FROM   queries q
+                    CROSS JOIN LATERAL (
+                        SELECT id, centroid
+                        FROM   clusters
+                        ORDER BY centroid <=> q.vec
+                        LIMIT  {k}
+                    ) c
+                    WHERE  1.0 - (c.centroid <=> q.vec) >= :threshold
+                    ORDER BY q.idx, similarity DESC
+                """),
+                {"threshold": min_similarity},
+            ).fetchall()
+
+            # Group results by query index within this chunk
+            chunk_results: dict[int, list[tuple[uuid.UUID, float]]] = defaultdict(list)
+            for row in rows:
+                chunk_results[row.idx].append((row.id, float(row.similarity)))
+
+            for i in range(len(chunk)):
+                all_results.append(chunk_results.get(i, []))
+
+        return all_results
+
 
 # ── Module-level singleton ─────────────────────────────────────────────────────
 # Replace the return value to swap backends (FAISS, Milvus, etc.).
@@ -87,5 +157,8 @@ _backend: VectorSearchBackend | None = None
 def get_vector_backend() -> VectorSearchBackend:
     global _backend
     if _backend is None:
-        _backend = PgvectorClusterSearch(probes=settings.pgvector_probes)
+        _backend = PgvectorClusterSearch(
+            probes=settings.pgvector_probes,
+            ef_search=settings.pgvector_ef_search,
+        )
     return _backend

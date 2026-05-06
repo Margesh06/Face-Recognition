@@ -10,7 +10,7 @@ sqlalchemy==2.0.35
 greenlet>=3.0.0           # required by SQLAlchemy async
 asyncpg==0.29.0          # async PostgreSQL driver
 psycopg2-binary==2.9.9   # sync driver for Celery workers
-pgvector==0.3.2           # pgvector SQLAlchemy type
+pgvector==0.8.0           # pgvector SQLAlchemy type (0.8+ required for HNSW index support)
 
 # Task queue
 celery[redis]==5.4.0

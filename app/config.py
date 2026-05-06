@@ -40,7 +40,8 @@ class Settings(BaseSettings):
 
     # pgvector
     # probes / lists ≈ 5-10% gives ~95% recall; raise for more accuracy at cost of speed
-    pgvector_probes: int = 10     # IVFFlat probes for cluster centroid search (lists=200)
+    pgvector_probes: int = 10     # IVFFlat probes (kept for backward compat / fallback)
+    pgvector_ef_search: int = 40  # HNSW ef_search — 40 gives ~99% recall; raise for more accuracy
 
     # Clustering
     # DBSCAN: eps = cosine distance threshold (0 = identical, 1 = orthogonal)

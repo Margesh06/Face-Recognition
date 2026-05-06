@@ -260,27 +260,35 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
 
             lq_assignments: list[tuple[str, str]] = []
             lq_matched_ids: set[str] = set()
-            for rec in lq_records:
-                match: Optional[tuple[str, float]] = None
 
-                # 1. Check new HQ clusters created this run (not yet in pgvector)
-                if new_hq_centroids:
-                    ids = list(new_hq_centroids.keys())
-                    mat = np.vstack(list(new_hq_centroids.values()))
-                    sims = mat @ rec.embedding
-                    best = int(np.argmax(sims))
-                    if float(sims[best]) >= threshold:
-                        match = (ids[best], float(sims[best]))
+            # Stage 3 Step A: batch check against new HQ clusters created this run
+            # (not yet in pgvector). Build the centroid matrix ONCE and do a single
+            # (L, 512) @ (512, C) matmul for all LQ faces instead of rebuilding per face.
+            if new_hq_centroids and lq_records:
+                hq_ids  = list(new_hq_centroids.keys())
+                hq_mat  = np.vstack(list(new_hq_centroids.values()))   # (C, 512) — built once
+                lq_embs = np.vstack([r.embedding for r in lq_records]) # (L, 512)
+                all_sims = lq_embs @ hq_mat.T                           # (L, C) — one BLAS call
+                best_col = np.argmax(all_sims, axis=1)                   # (L,)
+                best_sim = all_sims[np.arange(len(lq_records)), best_col]
 
-                # 2. Fall back to pgvector for clusters from previous events
-                if match is None:
-                    results = backend.search_clusters(db, rec.embedding, k=1, min_similarity=threshold)
+                for rec, col, sim in zip(lq_records, best_col, best_sim):
+                    if float(sim) >= threshold:
+                        lq_assignments.append((rec.face_id, hq_ids[int(col)]))
+                        lq_matched_ids.add(rec.face_id)
+
+            # Stage 3 Step B: batch pgvector search for still-unmatched LQ faces
+            # (clusters from previous events). One round-trip per 200 faces instead of one per face.
+            unmatched_lq = [r for r in lq_records if r.face_id not in lq_matched_ids]
+            if unmatched_lq:
+                unmatched_embs = np.vstack([r.embedding for r in unmatched_lq])  # (U, 512)
+                batch_results = backend.search_clusters_batch(
+                    db, unmatched_embs, k=1, min_similarity=threshold
+                )
+                for rec, results in zip(unmatched_lq, batch_results):
                     if results:
-                        match = (str(results[0][0]), results[0][1])
-
-                if match:
-                    lq_assignments.append((rec.face_id, match[0]))
-                    lq_matched_ids.add(rec.face_id)
+                        lq_assignments.append((rec.face_id, str(results[0][0])))
+                        lq_matched_ids.add(rec.face_id)
 
             # ── Stage 4: Unmatched LQ faces → cluster and create new groups ──
             # Handles people who only appear in blurry/angled shots in this event.

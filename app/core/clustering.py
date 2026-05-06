@@ -73,6 +73,7 @@ _DBSCAN_SHARD_SIZE      = 2_000   # target faces per shard
 _MERGE_EPS_SLACK        = 0.05    # relaxed threshold; 0.05 catches profile/frontal pose splits
 _MERGE_TOP_K            = 3       # max representatives per group for merge
 _KMEANS_N_INIT          = 5       # KMeans restarts for stable shard boundaries
+_MERGE_BATCH            = 1024    # rows per BLAS chunk in _merge_shard_groups
 
 
 # ── Shard helpers ─────────────────────────────────────────────────────────────
@@ -146,12 +147,25 @@ def _merge_shard_groups(
         parent[find(x)] = find(y)
 
     threshold = 1.0 - eps - _MERGE_EPS_SLACK
-    for i in range(n):
-        for j in range(i + 1, n):
-            if find(i) == find(j):
+
+    # Batch matmul: stack group centroids (reps[i][0]) into (G, 512), then compute
+    # similarity in row-chunks via BLAS — replaces O(G²) Python loop with vectorised ops.
+    # Centroid comparison is sufficient here; _MERGE_EPS_SLACK adds slack for pose splits.
+    centroid_mat = np.vstack([r[0] for r in reps])   # (G, 512) float32
+
+    for batch_start in range(0, n, _MERGE_BATCH):
+        batch_end = min(batch_start + _MERGE_BATCH, n)
+        chunk = centroid_mat[batch_start:batch_end]   # (B, 512)
+        sims = chunk @ centroid_mat.T                  # (B, G) — one BLAS call
+
+        # Only upper triangle (j > i) to avoid processing each pair twice
+        rows, cols = np.where(sims >= threshold)
+        for row, col in zip(rows, cols):
+            i = batch_start + int(row)
+            j = int(col)
+            if j <= i:
                 continue
-            sim_matrix = reps[i] @ reps[j].T        # (1+k, 1+k)
-            if float(sim_matrix.max()) >= threshold:
+            if find(i) != find(j):
                 union(i, j)
 
     # Consolidate
@@ -266,21 +280,23 @@ def assign_within_event_clusters(
 
     # Clusters created in this batch (not yet in DB): centroid kept in RAM
     # so intra-event groups can match each other without a DB round-trip.
-    pending: dict[str, np.ndarray] = {}  # cluster_id → centroid
+    # Use parallel list + pre-stacked matrix so the matmul doesn't require
+    # an np.vstack rebuild on every group iteration.
+    pending_ids:  list[str]            = []
+    pending_rows: list[np.ndarray]     = []   # each entry: (512,) centroid
+    pending_mat:  Optional[np.ndarray] = None  # (P, 512) — rebuilt only when P grows
 
     assignments: list[ClusterAssignment] = []
     updates: list[ClusterUpdate] = []
 
     for wc in within_event_clusters:
-        # 1. Check pending (same-batch) clusters first (brute-force, small N)
+        # 1. Check pending (same-batch) clusters first — pending_mat already stacked
         match: Optional[tuple[str, float]] = None
-        if pending:
-            mat = np.vstack(list(pending.values()))
-            ids = list(pending.keys())
-            sims = mat @ wc.centroid
+        if pending_ids:
+            sims = pending_mat @ wc.centroid          # (P,) — no vstack per iteration
             best = int(np.argmax(sims))
             if float(sims[best]) >= threshold:
-                match = (ids[best], float(sims[best]))
+                match = (pending_ids[best], float(sims[best]))
 
         # 2. Fall back to pgvector ANN on persisted clusters
         if match is None:
@@ -296,7 +312,11 @@ def assign_within_event_clusters(
             cluster_id = str(uuid.uuid4())
             sim = 1.0
             is_new = True
-            pending[cluster_id] = wc.centroid
+            # Append to running list and re-stack — only happens once per new person,
+            # so cost is amortised across the entire within_event_clusters loop.
+            pending_ids.append(cluster_id)
+            pending_rows.append(wc.centroid)
+            pending_mat = np.vstack(pending_rows)   # (P, 512)
 
         for face_id in wc.face_ids:
             assignments.append(ClusterAssignment(
@@ -312,10 +332,6 @@ def assign_within_event_clusters(
             new_face_count=len(wc.face_ids),
             new_event_id=None,   # caller fills this in
         ))
-
-        # Update pending centroid for next iteration in same batch
-        if cluster_id in pending:
-            pending[cluster_id] = wc.centroid
 
     return assignments, updates
 
