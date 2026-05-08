@@ -7,8 +7,8 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str = "postgresql+asyncpg://photocluster:changeme@localhost/photocluster"
-    database_pool_size: int = 20
-    database_max_overflow: int = 10
+    database_pool_size: int = 50    # was 20; 100 extract + 20 cluster workers need headroom
+    database_max_overflow: int = 20  # was 10
 
     # Redis / Celery
     redis_url: str = "redis://localhost:6379/0"
@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     # Face quality filters (applied after detection, before saving to DB)
     # Set to 0 to disable a filter.
     face_min_blur_score: float = 80.0    # Laplacian variance; 80 rejects blurry crops without over-filtering runners
-    face_min_brightness: float = 55.0    # mean grayscale pixel value; rejects dark/night detections
+    face_min_brightness: float = 35.0    # mean grayscale pixel value; 35 catches runners in shadow/backlit without rejecting extreme-dark blobs
     face_min_size_px: int = 60           # minimum face crop dimension (px); rejects tiny detections
 
     # pgvector
@@ -48,6 +48,26 @@ class Settings(BaseSettings):
     dbscan_eps: float = 0.60       # 0.60 covers profile/frontal ArcFace distance (0.55–0.65 range)
     dbscan_min_samples: int = 1    # 1 = every face forms a cluster (no noise label)
     cluster_merge_threshold: float = 0.50  # raised from 0.45 — catches same-person LQ/cross-event splits
+    cluster_centroid_k:      int   = 20   # centroid ANN candidates (k=20 for stable recall at 1M+ vectors)
+    cluster_anchor_k:        int   = 50   # anchor ANN candidates (wider pool; deduplicated in Python)
+    centroid_ema_alpha:      float = 0.3  # EMA weight applied to incoming centroid on update
+    anchor_min_blur:         float = 20.0 # Laplacian variance floor; faces below skip anchor upsert
+    anchor_max_yaw:          float = 75.0 # |yaw| ceiling in degrees; extreme poses skip anchor upsert
+
+    # Pose-specific cosine similarity thresholds for anchor matching
+    # ArcFace similarity drops with yaw delta — mirror profiles need the most lenient gate.
+    threshold_frontal_frontal: float = 0.55   # tight — frontal embeddings are most discriminative
+    threshold_same_profile:    float = 0.45   # same-side profile (left↔left or right↔right)
+    threshold_mirror_profile:  float = 0.35   # left ↔ right cross-match (most lenient)
+    threshold_cross_pose:      float = 0.40   # frontal ↔ any profile
+
+    # Safety guard — max cosine distance for cross-event merge acceptance
+    cluster_max_radius: float = 0.65          # reject merge if incoming embedding is farther than this
+
+    # Fast-path threshold — skip anchor searches + reranking when centroid is already confident.
+    # At 0.65 similarity the centroid match is unambiguous; anchor searches only add value for
+    # weak/missing centroid matches (new people, profile-heavy clusters, cross-pose mismatches).
+    strong_centroid_threshold: float = 0.65
 
     # API
     secret_key: str = "change-me-in-production"
@@ -61,6 +81,7 @@ class Settings(BaseSettings):
 
     # Periodic tasks
     recluster_cron: str = "0 3 * * *"  # 3 AM daily re-cluster
+    recluster_lookback_days: int = 7   # only recluster events with photos in the last N days
 
 
 @lru_cache

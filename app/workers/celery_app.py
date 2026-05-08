@@ -14,18 +14,26 @@ from __future__ import annotations
 
 import logging
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
+import cv2
 import numpy as np
 from celery import Celery
-from sqlalchemy import select, func
+from celery.schedules import crontab
+from sqlalchemy import select, text
 
 from app.config import get_settings
+import redis as redis_client
+
 from app.core.clustering import (
     FaceRecord,
     assign_within_event_clusters,
+    ema_centroid,
     group_faces_within_event,
-    weighted_centroid,
+    _cluster_safe_to_merge,
+    _local_merge_check,
+    _compact_soft_merges,
 )
 from app.core.face_extractor import extract_faces
 from app.core.vector_search import get_vector_backend
@@ -35,6 +43,50 @@ from app.storage.s3 import download_bytes, upload_bytes
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+
+# ── Shared helpers ────────────────────────────────────────────────────────────
+
+def _chunks(lst, n):
+    """Yield successive n-sized chunks from lst."""
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
+
+
+def _upload_cluster_avatar(cluster_id: str, best_face_id: str) -> Optional[str]:
+    """
+    Download best face's photo, crop using stored bbox, upload to S3. Returns s3 key.
+    Opens its own session so this is safe to call from ThreadPoolExecutor threads.
+    """
+    with get_sync_session() as session:
+        face_row = session.get(Face, uuid.UUID(best_face_id))
+        if not face_row:
+            return None
+        photo_row = session.get(Photo, face_row.photo_id)
+        if not photo_row:
+            return None
+        s3_key = photo_row.s3_key
+        bbox = (face_row.bbox_x, face_row.bbox_y, face_row.bbox_w, face_row.bbox_h)
+    # Session closed — all S3/CPU work happens outside the session
+    image_bytes = download_bytes(s3_key)
+    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    margin = 20
+    x1 = max(0, int(bbox[0] * w) - margin)
+    y1 = max(0, int(bbox[1] * h) - margin)
+    x2 = min(w, int((bbox[0] + bbox[2]) * w) + margin)
+    y2 = min(h, int((bbox[1] + bbox[3]) * h) + margin)
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
+    _, crop_bytes = cv2.imencode(".jpg", crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    key = f"avatars/{cluster_id}.jpg"
+    upload_bytes(bytes(crop_bytes), key, "image/jpeg")
+    return key
+
 
 # ── Celery app ────────────────────────────────────────────────────────────────
 
@@ -53,8 +105,16 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     task_routes={
-        "app.workers.celery_app.extract_faces_task":       {"queue": "extract"},
-        "app.workers.celery_app.cluster_and_assign_task":  {"queue": "cluster"},
+        "app.workers.celery_app.extract_faces_task":        {"queue": "extract"},
+        "app.workers.celery_app.cluster_and_assign_task":   {"queue": "cluster"},
+        "app.workers.celery_app.nightly_recluster_all":     {"queue": "cluster"},
+        "app.workers.celery_app.nightly_recluster_event":   {"queue": "cluster"},
+    },
+    beat_schedule={
+        "nightly-recluster": {
+            "task": "app.workers.celery_app.nightly_recluster_all",
+            "schedule": crontab(hour=2, minute=0),   # 02:00 UTC daily
+        },
     },
 )
 
@@ -97,9 +157,6 @@ def extract_faces_task(self, photo_id: str) -> dict:
             new_face_ids = []
             for det in result.faces:
                 face_id = str(uuid.uuid4())
-                face_s3_key = f"faces/{event_id}/{face_id}.jpg"
-                upload_bytes(det.face_crop_bytes, face_s3_key, "image/jpeg")
-
                 face = Face(
                     id=uuid.UUID(face_id),
                     photo_id=photo.id,
@@ -116,6 +173,7 @@ def extract_faces_task(self, photo_id: str) -> dict:
                     brightness=det.brightness,
                     age_estimate=det.age_estimate,
                     gender_estimate=det.gender_estimate,
+                    pose_yaw=det.pose_yaw,
                 )
                 db.add(face)
                 new_face_ids.append((face_id, det.embedding))
@@ -126,8 +184,18 @@ def extract_faces_task(self, photo_id: str) -> dict:
             photo.height = result.image_height
             db.commit()
 
-        # Check if this was the last pending photo in the event
-        _maybe_trigger_clustering(str(event_id))
+        # Atomically decrement Redis counter; trigger clustering when all photos done.
+        # Counter is initialised by upload_photos() in main.py before tasks are queued.
+        remaining = _redis.decr(f"photo-remaining:{str(event_id)}")
+        if remaining == 0:
+            logger.info("All photos done for event %s — triggering clustering", event_id)
+            cluster_and_assign_task.apply_async(args=[str(event_id)], queue="cluster")
+            _RECLUSTER_COUNTDOWN = 600   # seconds — wait for online clustering to finish
+            lock_key = f"recluster-lock:{str(event_id)}"
+            if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
+                nightly_recluster_event.apply_async(
+                    args=[str(event_id)], queue="cluster", countdown=_RECLUSTER_COUNTDOWN
+                )
 
         return {"photo_id": photo_id, "face_count": len(new_face_ids)}
 
@@ -136,16 +204,7 @@ def extract_faces_task(self, photo_id: str) -> dict:
         raise self.retry(exc=exc)
 
 
-def _maybe_trigger_clustering(event_id: str) -> None:
-    with get_sync_session() as db:
-        pending = db.scalar(
-            select(func.count(Photo.id))
-            .where(Photo.event_id == uuid.UUID(event_id))
-            .where(Photo.status.in_(["pending", "processing"]))
-        )
-    if pending == 0:
-        logger.info("All photos done for event %s — triggering clustering", event_id)
-        cluster_and_assign_task.apply_async(args=[event_id], queue="cluster")
+_redis = redis_client.from_url(settings.redis_url)
 
 
 # ── Task 2: Cluster faces in event and assign to global clusters ──────────────
@@ -172,6 +231,7 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 select(
                     Face.id, Face.embedding, Face.detection_score,
                     Face.is_low_quality, Face.blur_score, Face.brightness,
+                    Face.pose_yaw,
                 )
                 .where(Face.event_id == uuid.UUID(event_id))
                 .where(Face.cluster_id.is_(None))
@@ -215,6 +275,8 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                     face_id=str(r.id),
                     embedding=np.array(r.embedding, dtype=np.float32),
                     detection_score=float(r.detection_score),
+                    blur_score=float(r.blur_score) if r.blur_score is not None else 0.0,
+                    pose_yaw=float(r.pose_yaw) if r.pose_yaw is not None else None,
                 )
                 is_lq = (
                     r.is_low_quality
@@ -228,10 +290,8 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 else:
                     hq_records.append(rec)
 
-            existing_cluster_ids = {
-                str(r.id)
-                for r in db.execute(select(Cluster.id)).all()
-            }
+            # new_cluster_ids is derived after assign_within_event_clusters below —
+            # no full Cluster table scan needed (Fix 5).
 
             # ── Stage 1 & 2: HQ faces only → DBSCAN → pgvector cluster match ──
             assignments, updates = [], []
@@ -252,10 +312,12 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
             backend = get_vector_backend()
             threshold = 1.0 - settings.cluster_merge_threshold
 
+            # Derive new HQ cluster IDs from the is_new_cluster flag — no DB scan needed
+            new_hq_cluster_ids = {a.cluster_id for a in assignments if a.is_new_cluster}
             new_hq_centroids: dict[str, np.ndarray] = {
                 upd.cluster_id: upd.new_centroid
                 for upd in updates
-                if upd.cluster_id not in existing_cluster_ids
+                if upd.cluster_id in new_hq_cluster_ids
             }
 
             lq_assignments: list[tuple[str, str]] = []
@@ -283,7 +345,7 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
             if unmatched_lq:
                 unmatched_embs = np.vstack([r.embedding for r in unmatched_lq])  # (U, 512)
                 batch_results = backend.search_clusters_batch(
-                    db, unmatched_embs, k=1, min_similarity=threshold
+                    db, unmatched_embs, k=settings.cluster_centroid_k, min_similarity=threshold
                 )
                 for rec, results in zip(unmatched_lq, batch_results):
                     if results:
@@ -311,22 +373,24 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                 )
                 lq_within_groups = group_faces_within_event(lq_unmatched)
                 lq_new_assignments, lq_new_updates = assign_within_event_clusters(lq_within_groups, db)
-                # Only create new clusters from LQ — skip existing-cluster updates
+                # Only create new clusters from LQ — skip existing-cluster updates.
+                # Use is_new_cluster flag — no DB scan needed.
+                lq_new_cluster_ids_from_stage4 = {a.cluster_id for a in lq_new_assignments if a.is_new_cluster}
                 lq_new_updates = [
                     u for u in lq_new_updates
-                    if u.cluster_id not in existing_cluster_ids
+                    if u.cluster_id in lq_new_cluster_ids_from_stage4
                 ]
-                lq_new_cluster_ids_from_stage4 = {u.cluster_id for u in lq_new_updates}
                 lq_new_assignments = [
                     a for a in lq_new_assignments
                     if a.cluster_id in lq_new_cluster_ids_from_stage4
                 ]
 
         # ── Compute which clusters are brand-new (not yet in DB) ─────────────
-        new_cluster_ids = {
-            upd.cluster_id for upd in updates
-            if upd.cluster_id not in existing_cluster_ids
-        } | {u.cluster_id for u in lq_new_updates}
+        # Derived from is_new_cluster flag — no full Cluster table scan needed.
+        new_cluster_ids = (
+            {a.cluster_id for a in assignments if a.is_new_cluster}
+            | {u.cluster_id for u in lq_new_updates}
+        )
 
         # Best representative face per new cluster (HQ preferred; LQ as fallback)
         best_face_per_cluster: dict[str, tuple[str, float]] = {}
@@ -353,92 +417,209 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
         )
 
         with get_sync_session() as db:
-            # Create new HQ Cluster rows FIRST (FK must exist before faces reference it)
-            hq_new_cluster_ids = {
-                upd.cluster_id for upd in updates
-                if upd.cluster_id not in existing_cluster_ids
-            }
+            # ── Create new HQ Cluster rows FIRST (FK must exist before faces reference them) ──
+            # new_cluster_ids already computed above from is_new_cluster flag (no DB scan).
+            hq_new_cluster_ids = new_cluster_ids - {u.cluster_id for u in lq_new_updates}
             for cluster_id in hq_new_cluster_ids:
                 upd = next(u for u in updates if u.cluster_id == cluster_id)
-                best_face_id = best_face_per_cluster.get(cluster_id, (None, 0))[0]
-                rep_key = f"faces/{event_id}/{best_face_id}.jpg" if best_face_id else None
-
                 db.add(Cluster(
                     id=uuid.UUID(cluster_id),
                     centroid=upd.new_centroid.tolist(),
                     face_count=upd.new_face_count,
                     event_count=1,
-                    representative_s3_key=rep_key,
+                    representative_s3_key=None,  # filled by avatar upload below
                 ))
 
-            # Update existing Cluster rows (weighted centroid + counts) — HQ only
-            for upd in updates:
-                if upd.cluster_id in existing_cluster_ids:
-                    existing = db.get(Cluster, uuid.UUID(upd.cluster_id))
-                    if existing:
-                        existing.centroid = weighted_centroid(
-                            np.array(existing.centroid, dtype=np.float32),
-                            existing.face_count,
-                            upd.new_centroid,
-                            upd.new_face_count,
-                        ).tolist()
-                        existing.face_count += upd.new_face_count
-                        seen_in_event = db.scalar(
-                            select(func.count(Face.id))
-                            .where(Face.cluster_id == uuid.UUID(upd.cluster_id))
-                            .where(Face.event_id == uuid.UUID(event_id))
-                        )
-                        if seen_in_event == upd.new_face_count:
-                            existing.event_count += 1
+            # ── Batch update existing Cluster rows (Fix 6) ───────────────────
+            # Step 1: fetch all existing clusters needing update in ONE query
+            existing_ids_to_update = [
+                uuid.UUID(upd.cluster_id) for upd in updates
+                if upd.cluster_id not in new_cluster_ids
+            ]
+            if existing_ids_to_update:
+                existing_rows = {
+                    str(r.id): r
+                    for r in db.execute(
+                        select(Cluster).where(Cluster.id.in_(existing_ids_to_update))
+                    ).scalars().all()
+                }
+                # Step 2: event-seen counts in ONE query
+                event_seen = {
+                    str(row.cluster_id): row.cnt
+                    for row in db.execute(
+                        text(
+                            "SELECT cluster_id, COUNT(*) AS cnt FROM faces "
+                            "WHERE cluster_id = ANY(:ids) AND event_id = :eid GROUP BY cluster_id"
+                        ),
+                        {"ids": existing_ids_to_update, "eid": uuid.UUID(event_id)},
+                    ).fetchall()
+                }
+                # Step 3: compute EMA centroids in Python, bulk UPDATE chunked at 500 rows
+                _CHUNK = 500
+                centroid_updates: list[tuple[str, list, int, int]] = []
+                for upd in updates:
+                    if upd.cluster_id in new_cluster_ids:
+                        continue
+                    row = existing_rows.get(upd.cluster_id)
+                    if not row:
+                        continue
+                    new_centroid = ema_centroid(
+                        np.array(row.centroid, dtype=np.float32),
+                        upd.new_centroid,
+                        alpha=settings.centroid_ema_alpha,
+                    )
+                    event_inc = 1 if event_seen.get(upd.cluster_id, 0) == 0 else 0
+                    centroid_updates.append((
+                        upd.cluster_id,
+                        new_centroid.tolist(),
+                        upd.new_face_count,
+                        event_inc,
+                    ))
+                for chunk in _chunks(centroid_updates, _CHUNK):
+                    values_sql = ", ".join(
+                        f"('{cid}'::uuid, ARRAY{centroid}::vector, {fc}, {ei})"
+                        for cid, centroid, fc, ei in chunk
+                    )
+                    db.execute(text(f"""
+                        UPDATE clusters SET
+                          centroid    = v.centroid,
+                          face_count  = clusters.face_count + v.face_count,
+                          event_count = clusters.event_count + v.event_inc,
+                          updated_at  = NOW()
+                        FROM (VALUES {values_sql}) AS v(id, centroid, face_count, event_inc)
+                        WHERE clusters.id = v.id
+                    """))
 
-            # Flush so all Cluster rows exist before face FK assignments
+            # Flush so all Cluster rows exist before face FK assignments and anchor inserts
             db.flush()
 
-            # Assign HQ faces
-            cluster_to_hq_faces: dict[str, list[str]] = {}
-            for a in assignments:
-                cluster_to_hq_faces.setdefault(a.cluster_id, []).append(a.face_id)
-            for cluster_id, face_ids in cluster_to_hq_faces.items():
-                db.execute(
-                    Face.__table__.update()
-                    .where(Face.id.in_([uuid.UUID(fid) for fid in face_ids]))
-                    .values(cluster_id=uuid.UUID(cluster_id))
-                )
+            # ── Batch anchor upserts (Fix 7) ──────────────────────────────────
+            # Replaces per-call upsert_cluster_anchor loop (was 6K DB calls for 3K anchors).
+            if within_event_groups:
+                face_id_to_row = {str(r.id): r for r in rows}
+                face_id_to_emb = {
+                    str(r.id): np.array(r.embedding, dtype=np.float32) for r in rows
+                }
+                assign_map = {a.face_id: a.cluster_id for a in assignments}
 
-            # Assign LQ faces matched to existing clusters (no centroid update)
-            for face_id, cluster_id in lq_assignments:
-                db.execute(
-                    Face.__table__.update()
-                    .where(Face.id == uuid.UUID(face_id))
-                    .values(cluster_id=uuid.UUID(cluster_id))
-                )
+                anchor_rows = []
+                for wg in within_event_groups:
+                    cluster_id = assign_map.get(wg.best_face_id)
+                    if not cluster_id:
+                        continue
+                    pose_map = {
+                        "frontal":       (wg.best_frontal_emb, wg.pose_quality.get("frontal",       0.0)),
+                        "left_profile":  (wg.best_left_emb,    wg.pose_quality.get("left_profile",  0.0)),
+                        "right_profile": (wg.best_right_emb,   wg.pose_quality.get("right_profile", 0.0)),
+                    }
+                    for pose_type, (emb, quality) in pose_map.items():
+                        if emb is None or quality == 0.0:
+                            continue
+                        anchor_rows.append({
+                            "id": str(uuid.uuid4()),
+                            "cluster_id": cluster_id,
+                            "pose_type": pose_type,
+                            "embedding": emb.tolist(),
+                            "quality_score": float(quality),
+                        })
 
-            # Create Stage 4 new clusters (LQ-only groups, no existing cluster matched)
+                _ANCHOR_CHUNK = 500
+                for chunk in _chunks(anchor_rows, _ANCHOR_CHUNK):
+                    parts = []
+                    for r in chunk:
+                        rid, cid, pt, emb, qs = r["id"], r["cluster_id"], r["pose_type"], r["embedding"], r["quality_score"]
+                        parts.append(f"('{rid}'::uuid, '{cid}'::uuid, '{pt}', ARRAY{emb}::vector, {qs}, 1)")
+                    values_sql = ", ".join(parts)
+                    db.execute(text(f"""
+                        INSERT INTO cluster_anchors (id, cluster_id, pose_type, embedding, quality_score, face_count)
+                        VALUES {values_sql}
+                        ON CONFLICT (cluster_id, pose_type) DO UPDATE SET
+                          embedding     = CASE WHEN EXCLUDED.quality_score > cluster_anchors.quality_score
+                                               THEN EXCLUDED.embedding
+                                               ELSE cluster_anchors.embedding END,
+                          quality_score = GREATEST(EXCLUDED.quality_score, cluster_anchors.quality_score),
+                          face_count    = cluster_anchors.face_count + 1,
+                          updated_at    = NOW()
+                    """))
+
+            # ── Local merge check (unchanged — runs only for high-quality faces) ──
+            _LOCAL_REFINE_MIN_SCORE = 0.80
+            _LOCAL_REFINE_MIN_BLUR  = 60.0
+            _LOCAL_REFINE_MIN_SIM   = 0.60
+            if within_event_groups:
+                for a in assignments:
+                    r = face_id_to_row.get(a.face_id)
+                    if r is None:
+                        continue
+                    if (float(r.detection_score) >= _LOCAL_REFINE_MIN_SCORE
+                            and float(r.blur_score or 0) >= _LOCAL_REFINE_MIN_BLUR):
+                        _local_merge_check(
+                            db, a.cluster_id,
+                            face_id_to_emb[a.face_id],
+                            _LOCAL_REFINE_MIN_SIM,
+                        )
+
+            # ── Create Stage 4 new clusters (LQ-only groups) ─────────────────
             for upd in lq_new_updates:
-                best_face_id = best_face_per_cluster.get(upd.cluster_id, (None, 0))[0]
-                rep_key = f"faces/{event_id}/{best_face_id}.jpg" if best_face_id else None
                 db.add(Cluster(
                     id=uuid.UUID(upd.cluster_id),
                     centroid=upd.new_centroid.tolist(),
                     face_count=upd.new_face_count,
                     event_count=1,
-                    representative_s3_key=rep_key,
+                    representative_s3_key=None,  # no avatar for LQ-only clusters
                 ))
 
             db.flush()
 
-            # Assign Stage 4 LQ faces to their new clusters
-            cluster_to_lq_new_faces: dict[str, list[str]] = {}
-            for a in lq_new_assignments:
-                cluster_to_lq_new_faces.setdefault(a.cluster_id, []).append(a.face_id)
-            for cluster_id, face_ids in cluster_to_lq_new_faces.items():
-                db.execute(
-                    Face.__table__.update()
-                    .where(Face.id.in_([uuid.UUID(fid) for fid in face_ids]))
-                    .values(cluster_id=uuid.UUID(cluster_id))
+            # ── Batch all face assignments (Fix 8) ────────────────────────────
+            # Combine HQ + LQ existing + LQ new into one VALUES UPDATE, chunked at 500.
+            all_face_assignments = (
+                [(a.face_id, a.cluster_id) for a in assignments]
+                + list(lq_assignments)
+                + [(a.face_id, a.cluster_id) for a in lq_new_assignments]
+            )
+            _FACE_CHUNK = 500
+            for chunk in _chunks(all_face_assignments, _FACE_CHUNK):
+                values_sql = ", ".join(
+                    f"('{face_id}'::uuid, '{cluster_id}'::uuid)"
+                    for face_id, cluster_id in chunk
                 )
+                db.execute(text(f"""
+                    UPDATE faces SET cluster_id = v.cid
+                    FROM (VALUES {values_sql}) AS v(fid, cid)
+                    WHERE faces.id = v.fid
+                """))
 
             db.commit()
+
+        # ── Upload cluster avatars in parallel (Fix 1) ───────────────────────
+        # One S3 upload per NEW cluster only (not per face). Runs after commit so
+        # face/photo rows are visible. Each thread opens its own session.
+        if best_face_per_cluster:
+            avatar_keys: dict[str, str] = {}
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                futures = {
+                    executor.submit(_upload_cluster_avatar, cid, fid_score[0]): cid
+                    for cid, fid_score in best_face_per_cluster.items()
+                    if fid_score[0] is not None
+                }
+                for future in as_completed(futures):
+                    cid = futures[future]
+                    try:
+                        key = future.result()
+                        if key:
+                            avatar_keys[cid] = key
+                    except Exception:
+                        logger.exception("Avatar upload failed for cluster %s", cid)
+
+            if avatar_keys:
+                with get_sync_session() as db:
+                    for cid, key in avatar_keys.items():
+                        db.execute(
+                            text("UPDATE clusters SET representative_s3_key = :key WHERE id = :id"),
+                            {"key": key, "id": uuid.UUID(cid)},
+                        )
+                    db.commit()
 
         total_assigned = len(assignments) + len(lq_assignments) + len(lq_new_assignments)
         return {
@@ -453,4 +634,151 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
 
     except Exception as exc:
         logger.exception("cluster_and_assign_task failed event=%s", event_id)
+        raise self.retry(exc=exc)
+
+
+# ── Task 3: Nightly all-events dispatcher ─────────────────────────────────────
+
+@celery_app.task(
+    name="app.workers.celery_app.nightly_recluster_all",
+    bind=True,
+    max_retries=1,
+)
+def nightly_recluster_all(self) -> dict:
+    """
+    Triggered by Celery beat at 02:00 UTC.
+    Dispatches nightly_recluster_event ONLY for events with recent photo activity
+    (last recluster_lookback_days days). Stale events are skipped entirely —
+    this keeps nightly cost proportional to upload activity, not total event count.
+    """
+    try:
+        from datetime import datetime, timedelta
+        cutoff = datetime.utcnow() - timedelta(days=settings.recluster_lookback_days)
+        with get_sync_session() as db:
+            event_ids = [
+                str(r.event_id)
+                for r in db.execute(
+                    select(Photo.event_id)
+                    .where(Photo.created_at >= cutoff)
+                    .distinct()
+                ).all()
+            ]
+        for eid in event_ids:
+            nightly_recluster_event.apply_async(args=[eid], queue="cluster")
+        logger.info(
+            "nightly_recluster_all: dispatched %d active events (lookback=%dd)",
+            len(event_ids), settings.recluster_lookback_days,
+        )
+        return {"dispatched": len(event_ids)}
+    except Exception as exc:
+        logger.exception("nightly_recluster_all failed")
+        raise self.retry(exc=exc)
+
+
+# ── Task 4: Nightly offline re-clustering for one event ───────────────────────
+
+@celery_app.task(
+    name="app.workers.celery_app.nightly_recluster_event",
+    bind=True,
+    max_retries=1,
+    default_retry_delay=300,
+)
+def nightly_recluster_event(self, event_id: str) -> dict:
+    """
+    Offline drift correction for a single event — dispatched by nightly_recluster_all.
+
+    Re-runs DBSCAN on all HQ faces in the event. When DBSCAN groups faces that
+    currently belong to different clusters, the majority cluster wins and minority
+    faces are reassigned. This corrects wrong splits caused by online clustering noise
+    (pose variation, occlusion, ordering effects).
+
+    A safety guard (cluster_max_radius) prevents runaway identity collapse.
+    """
+    try:
+        with get_sync_session() as db:
+            # Step 1: Compact soft merges older than 1 hour into face rows
+            compacted = _compact_soft_merges(db, event_id)
+            if compacted:
+                db.commit()
+
+            rows = db.execute(
+                select(
+                    Face.id, Face.embedding, Face.cluster_id,
+                    Face.detection_score, Face.blur_score, Face.pose_yaw,
+                )
+                .where(Face.event_id == uuid.UUID(event_id))
+                .where(Face.is_low_quality == False)
+                .where(Face.cluster_id.isnot(None))
+                .where(Face.detection_score >= settings.face_detection_min_score)
+            ).all()
+
+            if len(rows) < 2:
+                return {"event_id": event_id, "corrected": 0, "compacted": compacted}
+
+            face_records = [
+                FaceRecord(
+                    face_id=str(r.id),
+                    embedding=np.array(r.embedding, dtype=np.float32),
+                    detection_score=float(r.detection_score),
+                    blur_score=float(r.blur_score) if r.blur_score is not None else 0.0,
+                    pose_yaw=float(r.pose_yaw) if r.pose_yaw is not None else None,
+                )
+                for r in rows
+            ]
+            old_cluster_ids = {str(r.id): str(r.cluster_id) for r in rows}
+
+            # Re-run within-event DBSCAN using current settings
+            new_groups = group_faces_within_event(face_records)
+
+            corrections = 0
+            for group in new_groups:
+                if len(group.face_ids) < 2:
+                    continue
+
+                # Count votes: which existing cluster do most faces in this group belong to?
+                votes: dict[str, int] = {}
+                for fid in group.face_ids:
+                    cid = old_cluster_ids.get(fid)
+                    if cid:
+                        votes[cid] = votes.get(cid, 0) + 1
+
+                if len(votes) <= 1:
+                    continue  # all faces already agree — no correction needed
+
+                majority_cid = max(votes, key=lambda c: votes[c])
+                minority_face_ids = [
+                    fid for fid in group.face_ids
+                    if old_cluster_ids.get(fid) != majority_cid
+                ]
+                if not minority_face_ids:
+                    continue
+
+                # Safety guard: reject if the group centroid is too far from the majority cluster
+                if not _cluster_safe_to_merge(
+                    db, majority_cid, group.centroid, settings.cluster_max_radius
+                ):
+                    logger.warning(
+                        "nightly_recluster: safety guard rejected merge into %s (event=%s)",
+                        majority_cid, event_id,
+                    )
+                    continue
+
+                db.execute(
+                    Face.__table__.update()
+                    .where(Face.id.in_([uuid.UUID(fid) for fid in minority_face_ids]))
+                    .values(cluster_id=uuid.UUID(majority_cid))
+                )
+                corrections += len(minority_face_ids)
+                logger.info(
+                    "nightly_recluster: reassigned %d faces → cluster %s (event=%s)",
+                    len(minority_face_ids), majority_cid, event_id,
+                )
+
+            if corrections:
+                db.commit()
+
+        return {"event_id": event_id, "compacted": compacted, "corrected": corrections}
+
+    except Exception as exc:
+        logger.exception("nightly_recluster_event failed event=%s", event_id)
         raise self.retry(exc=exc)

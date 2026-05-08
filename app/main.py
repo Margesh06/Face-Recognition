@@ -39,6 +39,8 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from collections import defaultdict
+
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -46,16 +48,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, func, distinct, text
 from sqlalchemy.ext.asyncio import AsyncSession
+import redis as redis_client
 
 from app.config import get_settings
 from app.db import get_async_session
-from app.models import Cluster, Event, Face, Photo
+from app.models import Cluster, ClusterMerge, Event, Face, Photo
 from app.storage.s3 import generate_presigned_url, upload_bytes_async
 from app.workers.celery_app import cluster_and_assign_task, extract_faces_task
 from app.core.face_extractor import extract_faces
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+_redis = redis_client.from_url(settings.redis_url)
 
 app = FastAPI(title="PhotoCluster API", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -122,6 +127,47 @@ class UploadResponse(BaseModel):
     photo_ids: list[str]
 
 
+# ── Soft-merge resolution helpers ────────────────────────────────────────────
+
+async def _resolve_canonical(cid: uuid.UUID, db: AsyncSession) -> uuid.UUID:
+    """
+    Follow the soft-merge chain to the final winner (multi-hop: A→B→C returns C).
+    Falls back to cid if no uncompacted merge exists. Max 5 hops guards against cycles.
+    """
+    seen = {cid}
+    for _ in range(5):
+        row = (await db.execute(
+            text(
+                "SELECT winner_id FROM cluster_merges "
+                "WHERE loser_id = :cid AND is_compacted = FALSE"
+            ),
+            {"cid": cid},
+        )).fetchone()
+        if row is None:
+            break
+        next_id = row.winner_id
+        if next_id in seen:
+            break   # cycle guard
+        seen.add(next_id)
+        cid = next_id
+    return cid
+
+
+async def _get_cluster_family(cid: uuid.UUID, db: AsyncSession) -> list[uuid.UUID]:
+    """
+    Return [cid] + all cluster_ids that have been soft-merged into cid (not yet compacted).
+    Used so gallery queries include faces whose cluster_id hasn't been compacted yet.
+    """
+    rows = (await db.execute(
+        text(
+            "SELECT loser_id FROM cluster_merges "
+            "WHERE winner_id = :cid AND is_compacted = FALSE"
+        ),
+        {"cid": cid},
+    )).fetchall()
+    return [cid] + [r.loser_id for r in rows]
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 async def _get_event(slug: str, db: AsyncSession) -> Event:
@@ -143,14 +189,12 @@ async def _get_or_create_event(slug: str, db: AsyncSession) -> Event:
     return event
 
 
-async def _photo_to_out(photo: Photo, event_slug: str, db: AsyncSession) -> PhotoOut:
-    cluster_ids = (await db.execute(
-        select(Face.cluster_id)
-        .where(Face.photo_id == photo.id)
-        .where(Face.cluster_id.isnot(None))
-        .distinct()
-    )).scalars().all()
-
+def _photo_to_out_from_map(
+    photo: Photo,
+    event_slug: str,
+    photo_cluster_map: dict[str, list[str]],
+) -> PhotoOut:
+    """Convert a Photo ORM row to PhotoOut using a pre-fetched photo→cluster map."""
     return PhotoOut(
         id=str(photo.id),
         event_slug=event_slug,
@@ -160,8 +204,45 @@ async def _photo_to_out(photo: Photo, event_slug: str, db: AsyncSession) -> Phot
         height=photo.height,
         face_count=photo.face_count,
         taken_at=photo.taken_at,
-        cluster_ids=[str(c) for c in cluster_ids if c],
+        cluster_ids=photo_cluster_map.get(str(photo.id), []),
     )
+
+
+async def _fetch_photo_cluster_map(
+    photo_ids: list,
+    db: AsyncSession,
+) -> dict[str, list[str]]:
+    """
+    Fetch all photo→canonical_cluster mappings in ONE query.
+    Resolves soft-merges so uncompacted merges are visible.
+    """
+    if not photo_ids:
+        return {}
+    cluster_rows = await db.execute(
+        text("""
+            SELECT f.photo_id, COALESCE(cm.winner_id, f.cluster_id) AS canonical_id
+            FROM faces f
+            LEFT JOIN cluster_merges cm
+              ON cm.loser_id = f.cluster_id AND cm.is_compacted = FALSE
+            WHERE f.photo_id = ANY(:ids) AND f.cluster_id IS NOT NULL
+        """),
+        {"ids": photo_ids},
+    )
+    photo_cluster_map: dict[str, list[str]] = defaultdict(list)
+    seen: dict[str, set[str]] = defaultdict(set)
+    for row in cluster_rows.fetchall():
+        pid = str(row.photo_id)
+        cid = str(row.canonical_id)
+        if cid not in seen[pid]:
+            seen[pid].add(cid)
+            photo_cluster_map[pid].append(cid)
+    return dict(photo_cluster_map)
+
+
+async def _photo_to_out(photo: Photo, event_slug: str, db: AsyncSession) -> PhotoOut:
+    """Single-photo fallback (used by person_photos_in_event). Prefer _fetch_photo_cluster_map for batches."""
+    photo_cluster_map = await _fetch_photo_cluster_map([photo.id], db)
+    return _photo_to_out_from_map(photo, event_slug, photo_cluster_map)
 
 
 # ── UPLOAD ────────────────────────────────────────────────────────────────────
@@ -207,6 +288,13 @@ async def upload_photos(
     await db.commit()
     await asyncio.gather(*upload_coros, return_exceptions=True)
 
+    if photo_ids:
+        # Initialise Redis counter BEFORE queueing tasks so workers can DECR safely.
+        # incrby is atomic and safe for multiple concurrent upload batches.
+        redis_key = f"photo-remaining:{str(event.id)}"
+        _redis.incrby(redis_key, len(photo_ids))
+        _redis.expire(redis_key, 86400)   # safety net: expire after 24h
+
     for pid in photo_ids:
         extract_faces_task.apply_async(args=[pid], queue="extract")
 
@@ -233,7 +321,8 @@ async def event_gallery(
         .limit(page_size)
     )).scalars().all()
 
-    items = [await _photo_to_out(p, slug, db) for p in photos]
+    photo_cluster_map = await _fetch_photo_cluster_map([p.id for p in photos], db)
+    items = [_photo_to_out_from_map(p, slug, photo_cluster_map) for p in photos]
     return PaginatedPhotos(items=items, total=total, page=page, page_size=page_size,
                            pages=max(1, -(-total // page_size)))
 
@@ -248,23 +337,40 @@ async def event_clusters(
     """All person clusters (people) seen in this event, with photo counts."""
     event = await _get_event(slug, db)
 
-    rows = (await db.execute(
-        select(Cluster, func.count(Face.photo_id.distinct()).label("event_photo_count"))
-        .join(Face, Face.cluster_id == Cluster.id)
-        .where(Face.event_id == event.id)
-        .group_by(Cluster.id)
-        .order_by(func.count(Face.photo_id.distinct()).desc())
-    )).all()
+    # Resolve through soft-merge map: faces whose cluster was merged show under the winner
+    canon_rows = (await db.execute(
+        text(
+            "SELECT COALESCE(cm.winner_id, f.cluster_id) AS canonical_id, "
+            "       COUNT(DISTINCT f.photo_id) AS photo_count "
+            "FROM faces f "
+            "LEFT JOIN cluster_merges cm "
+            "  ON cm.loser_id = f.cluster_id AND cm.is_compacted = FALSE "
+            "WHERE f.event_id = :event_id AND f.cluster_id IS NOT NULL "
+            "GROUP BY canonical_id "
+            "ORDER BY photo_count DESC"
+        ),
+        {"event_id": event.id},
+    )).fetchall()
+
+    cluster_objs = {}
+    if canon_rows:
+        cids = [r.canonical_id for r in canon_rows]
+        for c in (await db.execute(select(Cluster).where(Cluster.id.in_(cids)))).scalars().all():
+            cluster_objs[c.id] = c
 
     return [
         ClusterOut(
-            id=str(r.Cluster.id),
-            display_name=r.Cluster.display_name,
-            avatar_url=generate_presigned_url(r.Cluster.representative_s3_key),
-            face_count=r.event_photo_count,
-            event_count=r.Cluster.event_count,
+            id=str(r.canonical_id),
+            display_name=cluster_objs[r.canonical_id].display_name if r.canonical_id in cluster_objs else None,
+            avatar_url=generate_presigned_url(
+                cluster_objs[r.canonical_id].representative_s3_key
+                if r.canonical_id in cluster_objs else None
+            ),
+            face_count=r.photo_count,
+            event_count=cluster_objs[r.canonical_id].event_count if r.canonical_id in cluster_objs else 0,
         )
-        for r in rows
+        for r in canon_rows
+        if r.canonical_id in cluster_objs
     ]
 
 
@@ -296,14 +402,19 @@ async def person_gallery(
     except ValueError:
         raise HTTPException(400, "Invalid cluster_id")
 
+    # Follow soft-merge chain: if this cluster was merged into another, use the winner
+    cid = await _resolve_canonical(cid, db)
     cluster = await db.get(Cluster, cid)
     if not cluster:
         raise HTTPException(404, "Cluster not found")
 
-    # All events this person appears in
+    # Include faces from soft-merged (uncompacted) loser clusters
+    cluster_family = await _get_cluster_family(cid, db)
+
+    # All events this person (+ merged clusters) appears in
     event_ids = (await db.execute(
         select(Face.event_id)
-        .where(Face.cluster_id == cid)
+        .where(Face.cluster_id.in_(cluster_family))
         .distinct()
     )).scalars().all()
 
@@ -326,10 +437,10 @@ async def person_gallery(
     event_groups: list[EventPhotosForCluster] = []
 
     for event in sorted(events, key=lambda e: e.created_at, reverse=True):
-        # Distinct photos where this person appears, in this event
+        # Distinct photos where this person (+ merged clusters) appears, in this event
         photo_ids = (await db.execute(
             select(Face.photo_id)
-            .where(Face.cluster_id == cid)
+            .where(Face.cluster_id.in_(cluster_family))
             .where(Face.event_id == event.id)
             .distinct()
         )).scalars().all()
@@ -340,27 +451,11 @@ async def person_gallery(
             .order_by(Photo.taken_at.asc().nulls_last(), Photo.created_at.asc())
         )).scalars().all()
 
-        photo_outs = []
-        for p in photos:
-            # Other clusters (people) in the same photo
-            other_clusters = (await db.execute(
-                select(Face.cluster_id)
-                .where(Face.photo_id == p.id)
-                .where(Face.cluster_id.isnot(None))
-                .distinct()
-            )).scalars().all()
-
-            photo_outs.append(PhotoOut(
-                id=str(p.id),
-                event_slug=event.slug,
-                thumb_url=generate_presigned_url(p.s3_thumb_key),
-                original_url=generate_presigned_url(p.s3_key),
-                width=p.width,
-                height=p.height,
-                face_count=p.face_count,
-                taken_at=p.taken_at,
-                cluster_ids=[str(c) for c in other_clusters if c],
-            ))
+        photo_cluster_map = await _fetch_photo_cluster_map([p.id for p in photos], db)
+        photo_outs = [
+            _photo_to_out_from_map(p, event.slug, photo_cluster_map)
+            for p in photos
+        ]
 
         total_photos += len(photo_outs)
         event_groups.append(EventPhotosForCluster(
@@ -394,11 +489,13 @@ async def person_photos_in_event(
     except ValueError:
         raise HTTPException(400, "Invalid cluster_id")
 
+    cid = await _resolve_canonical(cid, db)
+    cluster_family = await _get_cluster_family(cid, db)
     event = await _get_event(slug, db)
 
     photo_ids = (await db.execute(
         select(Face.photo_id)
-        .where(Face.cluster_id == cid)
+        .where(Face.cluster_id.in_(cluster_family))
         .where(Face.event_id == event.id)
         .distinct()
     )).scalars().all()
@@ -409,7 +506,8 @@ async def person_photos_in_event(
         .order_by(Photo.taken_at.asc().nulls_last())
     )).scalars().all()
 
-    return [await _photo_to_out(p, slug, db) for p in photos]
+    photo_cluster_map = await _fetch_photo_cluster_map([p.id for p in photos], db)
+    return [_photo_to_out_from_map(p, slug, photo_cluster_map) for p in photos]
 
 
 # ── LABEL A CLUSTER ───────────────────────────────────────────────────────────

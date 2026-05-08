@@ -53,10 +53,10 @@ class DetectedFace:
     detection_score: float
     age_estimate: Optional[float] = None
     gender_estimate: Optional[str] = None
-    face_crop_bytes: Optional[bytes] = None  # JPEG thumbnail of the face crop
     is_low_quality: bool = False             # blurry/dark — stored but excluded from clustering/centroid
     blur_score: float = 0.0
     brightness: float = 0.0
+    pose_yaw: Optional[float] = None        # InsightFace face.pose[1]; degrees; 0=frontal, >45=profile
 
 
 @dataclass
@@ -141,18 +141,14 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
             # L2-normalise embedding for cosine similarity via dot product
             emb = face.normed_embedding.astype(np.float32)
 
-            # Face crop for thumbnail
-            margin = 20  # px
-            cx1 = max(0, int(x1) - margin)
-            cy1 = max(0, int(y1) - margin)
-            cx2 = min(w, int(x2) + margin)
-            cy2 = min(h, int(y2) + margin)
-            crop = img[cy1:cy2, cx1:cx2]
-            crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
-            _, crop_bytes = cv2.imencode(".jpg", crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
-
             age = float(face.age) if hasattr(face, "age") and face.age is not None else None
             gender = ("male" if face.gender == 1 else "female") if hasattr(face, "gender") and face.gender is not None else None
+            pose_yaw: Optional[float] = None
+            if hasattr(face, "pose") and face.pose is not None:
+                try:
+                    pose_yaw = float(face.pose[1])   # InsightFace returns [pitch, yaw, roll]
+                except (IndexError, TypeError):
+                    pose_yaw = None
 
             detected.append(DetectedFace(
                 bbox=(rel_x, rel_y, rel_w, rel_h),
@@ -160,10 +156,10 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                 detection_score=score,
                 age_estimate=age,
                 gender_estimate=gender,
-                face_crop_bytes=bytes(crop_bytes),
                 is_low_quality=is_low_quality,
                 blur_score=blur_score,
                 brightness=brightness,
+                pose_yaw=pose_yaw,
             ))
 
         logger.info("photo=%s  found=%d  accepted=%d", photo_id, len(raw_faces), len(detected))

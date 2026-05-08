@@ -66,7 +66,50 @@ class Cluster(Base):
     created_at            = Column(DateTime(timezone=True), server_default=func.now())
     updated_at            = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-    faces = relationship("Face", back_populates="cluster", lazy="dynamic")
+    faces   = relationship("Face",          back_populates="cluster", lazy="dynamic")
+    anchors = relationship("ClusterAnchor", back_populates="cluster", lazy="dynamic")
+
+
+class ClusterAnchor(Base):
+    """
+    Best-quality face embedding per pose bucket for each cluster identity.
+    Up to 3 rows per cluster (frontal, left_profile, right_profile).
+    Anchors are replaced only when a higher-quality face is seen for that pose.
+    Used by the dual ANN search to improve cross-event recall for profile faces.
+    """
+    __tablename__ = "cluster_anchors"
+
+    id            = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cluster_id    = Column(UUID(as_uuid=True), ForeignKey("clusters.id", ondelete="CASCADE"),
+                           nullable=False, index=True)
+    pose_type     = Column(String, nullable=False)   # 'frontal' | 'left_profile' | 'right_profile'
+    embedding     = Column(Vector(512), nullable=False)
+    quality_score = Column(Float, nullable=False, default=0.0)
+    face_count    = Column(Integer, nullable=False, default=1)
+    created_at    = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at    = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    cluster = relationship("Cluster", back_populates="anchors")
+
+
+class ClusterMerge(Base):
+    """
+    Soft-merge record: loser cluster was merged into winner cluster.
+    Face rows keep their original cluster_id — this table is the truth layer.
+    Fully reversible: DELETE this row and faces snap back to their original cluster.
+    Compacted (is_compacted=True): face.cluster_id has been updated; row kept for audit.
+    """
+    __tablename__ = "cluster_merges"
+
+    id           = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    loser_id     = Column(UUID(as_uuid=True), ForeignKey("clusters.id", ondelete="CASCADE"),
+                          nullable=False, unique=True)
+    winner_id    = Column(UUID(as_uuid=True), ForeignKey("clusters.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    similarity   = Column(Float, nullable=False)
+    reason       = Column(String, nullable=False)   # 'local_refine' | 'nightly_batch' | 'manual'
+    merged_at    = Column(DateTime(timezone=True), server_default=func.now())
+    is_compacted = Column(Boolean, nullable=False, default=False)
 
 
 class Face(Base):
@@ -92,6 +135,7 @@ class Face(Base):
     brightness      = Column(Float)   # mean grayscale pixel value; NULL = same
     age_estimate    = Column(Float)
     gender_estimate = Column(String)
+    pose_yaw        = Column(Float)   # InsightFace face.pose[1] in degrees; NULL = extracted before this column
     created_at      = Column(DateTime(timezone=True), server_default=func.now())
 
     photo   = relationship("Photo",   back_populates="faces")
