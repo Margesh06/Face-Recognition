@@ -22,8 +22,6 @@ CREATE INDEX idx_clusters_centroid_hnsw ON clusters
     USING hnsw (centroid vector_cosine_ops)
     WITH (m = 16, ef_construction = 64);
 
--- 3. Add HNSW index on faces.embedding for future cross-event face-to-face search.
---    Not used by current queries but avoids a sequential scan if search is added later.
-CREATE INDEX idx_faces_embedding_hnsw ON faces
-    USING hnsw (embedding vector_cosine_ops)
-    WITH (m = 16, ef_construction = 64);
+-- 3. face-level embedding HNSW removed — no query currently uses it.
+--    All ANN searches target clusters.centroid or cluster_anchors.embedding.
+--    Add back when face-to-face search is implemented.

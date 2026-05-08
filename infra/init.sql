@@ -22,6 +22,7 @@ CREATE TABLE photos (
     event_id      UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     s3_key        TEXT NOT NULL UNIQUE,
     s3_thumb_key  TEXT,
+    content_hash  TEXT,
     original_name TEXT,
     file_size     BIGINT,
     width         INT,
@@ -35,6 +36,8 @@ CREATE TABLE photos (
 
 CREATE INDEX idx_photos_event  ON photos(event_id);
 CREATE INDEX idx_photos_status ON photos(status);
+CREATE UNIQUE INDEX idx_photos_event_hash ON photos(event_id, content_hash)
+    WHERE content_hash IS NOT NULL;
 
 -- ── Clusters ─────────────────────────────────────────────────────────────────
 -- One cluster = one person identity, global across all events.

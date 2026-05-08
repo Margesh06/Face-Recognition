@@ -54,8 +54,17 @@ from app.config import get_settings
 from app.db import get_async_session
 from app.models import Cluster, ClusterMerge, Event, Face, Photo
 from app.storage.s3 import generate_presigned_url, upload_bytes_async
-from app.workers.celery_app import cluster_and_assign_task, extract_faces_task
+from app.workers.celery_app import (
+    cluster_and_assign_task,
+    extract_faces_task,
+    extract_faces_batch_task,
+)
 from app.core.face_extractor import extract_faces
+
+
+def _chunks(lst, n):
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -124,6 +133,7 @@ class UploadResponse(BaseModel):
     event_slug: str
     uploaded: int
     queued: int
+    skipped_duplicates: int
     photo_ids: list[str]
 
 
@@ -260,6 +270,8 @@ async def upload_photos(
     photo_ids = []
     upload_coros = []
 
+    # Pre-compute hashes for all valid files, then bulk-check for duplicates.
+    candidates = []
     for file in files:
         ct = file.content_type or "image/jpeg"
         if ct not in settings.allowed_mime_types:
@@ -267,8 +279,26 @@ async def upload_photos(
         data = await file.read()
         if len(data) > settings.max_file_size_mb * 1024 * 1024:
             continue
-
         h = hashlib.sha256(data).hexdigest()
+        candidates.append((file, ct, data, h))
+
+    # Fetch hashes that already exist for this event in one query.
+    if candidates:
+        incoming_hashes = [h for _, _, _, h in candidates]
+        existing_hashes = set(
+            (await db.scalars(
+                select(Photo.content_hash)
+                .where(Photo.event_id == event.id)
+                .where(Photo.content_hash.in_(incoming_hashes))
+            )).all()
+        )
+    else:
+        existing_hashes = set()
+
+    for file, ct, data, h in candidates:
+        if h in existing_hashes:
+            continue  # duplicate — skip silently
+
         ext = (file.filename or "photo.jpg").rsplit(".", 1)[-1].lower()
         photo_id = str(uuid.uuid4())
         s3_key = f"events/{slug}/{h[:2]}/{h[2:4]}/{photo_id}.{ext}"
@@ -277,6 +307,7 @@ async def upload_photos(
             id=uuid.UUID(photo_id),
             event_id=event.id,
             s3_key=s3_key,
+            content_hash=h,
             original_name=file.filename,
             file_size=len(data),
             status="pending",
@@ -284,22 +315,27 @@ async def upload_photos(
         db.add(photo)
         photo_ids.append(photo_id)
         upload_coros.append(upload_bytes_async(data, s3_key, ct))
+        existing_hashes.add(h)  # guard against duplicates within the same request
 
     await db.commit()
     await asyncio.gather(*upload_coros, return_exceptions=True)
 
     if photo_ids:
-        # Initialise Redis counter BEFORE queueing tasks so workers can DECR safely.
+        # Initialise Redis counter BEFORE queueing tasks so workers can DECRBY safely.
         # incrby is atomic and safe for multiple concurrent upload batches.
         redis_key = f"photo-remaining:{str(event.id)}"
         _redis.incrby(redis_key, len(photo_ids))
         _redis.expire(redis_key, 86400)   # safety net: expire after 24h
 
-    for pid in photo_ids:
-        extract_faces_task.apply_async(args=[pid], queue="extract")
+    # Queue photos as batches of extract_batch_size (default 8).
+    # Each batch task: parallel S3 downloads + single GPU ArcFace call + DECRBY(N).
+    for chunk in _chunks(photo_ids, settings.extract_batch_size):
+        extract_faces_batch_task.apply_async(args=[chunk], queue="extract")
 
+    skipped = len(candidates) - len(photo_ids)
     return UploadResponse(event_slug=slug, uploaded=len(photo_ids),
-                          queued=len(photo_ids), photo_ids=photo_ids)
+                          queued=len(photo_ids), skipped_duplicates=skipped,
+                          photo_ids=photo_ids)
 
 
 # ── EVENT GALLERY (flat, for browsing the event) ──────────────────────────────

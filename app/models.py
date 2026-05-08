@@ -39,6 +39,7 @@ class Photo(Base):
     event_id      = Column(UUID(as_uuid=True), ForeignKey("events.id",   ondelete="CASCADE"), nullable=False, index=True)
     s3_key        = Column(String, nullable=False, unique=True)
     s3_thumb_key  = Column(String)
+    content_hash  = Column(String)
     original_name = Column(String)
     file_size     = Column(BigInteger)
     width         = Column(Integer)

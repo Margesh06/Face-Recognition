@@ -57,6 +57,7 @@ class DetectedFace:
     blur_score: float = 0.0
     brightness: float = 0.0
     pose_yaw: Optional[float] = None        # InsightFace face.pose[1]; degrees; 0=frontal, >45=profile
+    face_crop_bytes: Optional[bytes] = None  # 160×160 JPEG crop — uploaded to temp-crops/ during extraction
 
 
 @dataclass
@@ -138,6 +139,19 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                 )
             # ─────────────────────────────────────────────────────────────
 
+            # 160×160 face crop with margin — saved to temp-crops/ on S3 during extraction.
+            # At clustering time, S3 copy_object promotes the best face crop to avatars/
+            # without any re-download of the original photo.
+            margin = 20
+            cx1 = max(0, int(x1) - margin)
+            cy1 = max(0, int(y1) - margin)
+            cx2 = min(w, int(x2) + margin)
+            cy2 = min(h, int(y2) + margin)
+            crop = img[cy1:cy2, cx1:cx2]
+            crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
+            _, crop_bytes_arr = cv2.imencode(".jpg", crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            face_crop_bytes = bytes(crop_bytes_arr)
+
             # L2-normalise embedding for cosine similarity via dot product
             emb = face.normed_embedding.astype(np.float32)
 
@@ -160,6 +174,7 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                 blur_score=blur_score,
                 brightness=brightness,
                 pose_yaw=pose_yaw,
+                face_crop_bytes=face_crop_bytes,
             ))
 
         logger.info("photo=%s  found=%d  accepted=%d", photo_id, len(raw_faces), len(detected))
@@ -176,17 +191,203 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
                                 image_height=0, error=str(exc))
 
 
-# ── Batch extraction (for bulk import of 8L photos) ──────────────────────────
+# ── Batch extraction ──────────────────────────────────────────────────────────
 
 def extract_faces_batch(
     items: list[tuple[str, bytes]],  # list of (photo_id, image_bytes)
 ) -> list[ExtractionResult]:
-    """
-    Process a batch of images.  Each image is run independently so a single
-    corrupt file doesn't abort the batch.
-    """
+    """Sequential fallback — used when batch GPU inference is unavailable."""
     results = []
     for photo_id, image_bytes in items:
         result = extract_faces(image_bytes, photo_id)
         results.append(result)
+    return results
+
+
+def extract_faces_batch_optimized(
+    items: list[tuple[str, bytes]],
+) -> list[ExtractionResult]:
+    """
+    GPU-batched extraction: detect per image, then run ArcFace recognition in a
+    single ONNX session.run() call across ALL faces in the batch.
+
+    Speedup: ~8-20x GPU utilisation vs one-at-a-time calls.  Falls back to
+    sequential if InsightFace internals are unavailable.
+    """
+    try:
+        return _extract_faces_batch_gpu(items)
+    except Exception as exc:
+        logger.warning("Batch GPU inference failed, falling back to sequential: %s", exc)
+        return extract_faces_batch(items)
+
+
+def _extract_faces_batch_gpu(
+    items: list[tuple[str, bytes]],
+) -> list[ExtractionResult]:
+    """
+    Internal: GPU-batched path.  Steps:
+      1. Detect faces in each image via det_model.detect() (sequential, fast)
+      2. Apply quality filters, compute 160×160 face crops
+      3. Align all face crops at rec_model.input_size (112×112) for ArcFace
+      4. Run ONE rec_model.get_feat(all_aligned) ONNX call → all embeddings
+      5. Reassemble per-image results
+    """
+    from insightface.utils import face_align as insightface_align
+
+    face_app = get_face_app()
+    det_model = face_app.det_model
+    rec_model = face_app.models.get("recognition")
+
+    if rec_model is None:
+        return extract_faces_batch(items)
+
+    rec_input_size = rec_model.input_size[0]  # 112 for buffalo_l
+
+    # ── Phase 1: decode + detect ──────────────────────────────────────────
+    decoded: list[tuple[str, Optional[np.ndarray]]] = []
+    for photo_id, image_bytes in items:
+        try:
+            nparr = np.frombuffer(image_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        except Exception:
+            img = None
+        decoded.append((photo_id, img))
+
+    per_image_faces: list[list[dict]] = []
+    all_rec_crops: list = []  # aligned 112×112 BGR crops for ArcFace batch call
+
+    for img_idx, (photo_id, img) in enumerate(decoded):
+        if img is None:
+            per_image_faces.append([])
+            continue
+
+        h, w = img.shape[:2]
+        try:
+            bboxes, kpss = det_model.detect(img, max_num=0, metric="default")
+        except Exception as e:
+            logger.warning("Detection failed for photo %s: %s", photo_id, e)
+            per_image_faces.append([])
+            continue
+
+        if bboxes is None or len(bboxes) == 0:
+            per_image_faces.append([])
+            continue
+
+        faces_this_image: list[dict] = []
+        for i in range(bboxes.shape[0]):
+            score = float(bboxes[i, 4])
+            if score < settings.face_detection_min_score:
+                continue
+
+            x1 = max(0.0, float(bboxes[i, 0]))
+            y1 = max(0.0, float(bboxes[i, 1]))
+            x2 = min(float(w), float(bboxes[i, 2]))
+            y2 = min(float(h), float(bboxes[i, 3]))
+
+            face_w_px = x2 - x1
+            face_h_px = y2 - y1
+            if settings.face_min_size_px > 0 and (
+                face_w_px < settings.face_min_size_px
+                or face_h_px < settings.face_min_size_px
+            ):
+                continue
+
+            qx1, qy1 = max(0, int(x1)), max(0, int(y1))
+            qx2, qy2 = min(w, int(x2)), min(h, int(y2))
+            face_crop_raw = img[qy1:qy2, qx1:qx2]
+            if face_crop_raw.size == 0:
+                continue
+
+            gray = cv2.cvtColor(face_crop_raw, cv2.COLOR_BGR2GRAY)
+            blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            brightness = float(cv2.mean(gray)[0])
+            is_low_quality = (
+                (settings.face_min_blur_score > 0 and blur_score < settings.face_min_blur_score)
+                or (settings.face_min_brightness > 0 and brightness < settings.face_min_brightness)
+            )
+
+            # 160×160 crop for temp-crops/
+            margin = 20
+            cx1 = max(0, int(x1) - margin)
+            cy1 = max(0, int(y1) - margin)
+            cx2 = min(w, int(x2) + margin)
+            cy2 = min(h, int(y2) + margin)
+            crop = img[cy1:cy2, cx1:cx2]
+            crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
+            _, crop_bytes_arr = cv2.imencode(".jpg", crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            face_crop_bytes = bytes(crop_bytes_arr)
+
+            # Align for ArcFace batch call
+            kps = kpss[i]
+            rec_aligned = insightface_align.norm_crop(img, landmark=kps, image_size=rec_input_size)
+            rec_idx = len(all_rec_crops)
+            all_rec_crops.append(rec_aligned)
+
+            faces_this_image.append({
+                "bbox": (x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h),
+                "score": score,
+                "blur_score": blur_score,
+                "brightness": brightness,
+                "is_low_quality": is_low_quality,
+                "face_crop_bytes": face_crop_bytes,
+                "rec_idx": rec_idx,
+            })
+
+        per_image_faces.append(faces_this_image)
+
+    # ── Phase 2: single ONNX call for ALL faces ───────────────────────────
+    if not all_rec_crops:
+        return [
+            ExtractionResult(
+                photo_id=photo_id,
+                faces=[],
+                image_width=int(img.shape[1]) if img is not None else 0,
+                image_height=int(img.shape[0]) if img is not None else 0,
+                error=None if img is not None else "Could not decode image",
+            )
+            for photo_id, img in decoded
+        ]
+
+    # get_feat accepts a list of aligned crops → returns ndarray (N, 512)
+    all_embeddings = rec_model.get_feat(all_rec_crops)
+
+    # ── Phase 3: assemble results per image ───────────────────────────────
+    results: list[ExtractionResult] = []
+    for img_idx, (photo_id, img) in enumerate(decoded):
+        if img is None:
+            results.append(ExtractionResult(
+                photo_id=photo_id, faces=[], image_width=0, image_height=0,
+                error="Could not decode image",
+            ))
+            continue
+
+        h, w = img.shape[:2]
+        detected: list[DetectedFace] = []
+
+        for face_data in per_image_faces[img_idx]:
+            rec_idx = face_data["rec_idx"]
+            emb = np.array(all_embeddings[rec_idx], dtype=np.float32)
+            norm = np.linalg.norm(emb)
+            if norm > 0:
+                emb = emb / norm  # ensure L2-normalised
+
+            detected.append(DetectedFace(
+                bbox=face_data["bbox"],
+                embedding=emb,
+                detection_score=face_data["score"],
+                is_low_quality=face_data["is_low_quality"],
+                blur_score=face_data["blur_score"],
+                brightness=face_data["brightness"],
+                face_crop_bytes=face_data["face_crop_bytes"],
+                # age/gender/pose_yaw skipped in batch mode — not used by clustering
+            ))
+
+        logger.info(
+            "batch photo=%s  found=%d  accepted=%d",
+            photo_id, len(per_image_faces[img_idx]), len(detected),
+        )
+        results.append(ExtractionResult(
+            photo_id=photo_id, faces=detected, image_width=w, image_height=h,
+        ))
+
     return results

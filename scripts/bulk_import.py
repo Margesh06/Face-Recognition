@@ -96,10 +96,18 @@ def register_and_queue_photo(
     s3_key: str,
     original_name: Optional[str] = None,
     file_size: Optional[int] = None,
+    content_hash: Optional[str] = None,
 ) -> Optional[str]:
     """Register Photo row in DB and queue extraction. Skip if already exists."""
     with get_sync_session() as db:
-        existing = db.scalar(select(Photo).where(Photo.s3_key == s3_key))
+        # Prefer hash-based dedup (catches re-uploads with different s3_key); fall back to s3_key.
+        if content_hash:
+            existing = db.scalar(
+                select(Photo).where(Photo.event_id == uuid.UUID(event_id),
+                                    Photo.content_hash == content_hash)
+            )
+        else:
+            existing = db.scalar(select(Photo).where(Photo.s3_key == s3_key))
         if existing:
             return None  # already imported
 
@@ -108,6 +116,7 @@ def register_and_queue_photo(
             id=uuid.UUID(photo_id),
             event_id=uuid.UUID(event_id),
             s3_key=s3_key,
+            content_hash=content_hash,
             original_name=original_name,
             file_size=file_size,
             status="pending",
@@ -135,6 +144,7 @@ def upload_and_register(
     return register_and_queue_photo(
         event_id=event_id,
         s3_key=s3_key,
+        content_hash=h,
         original_name=file_path.name,
         file_size=len(data),
     )

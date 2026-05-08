@@ -84,3 +84,16 @@ def delete_object(s3_key: str) -> None:
         _s3_client().delete_object(Bucket=settings.s3_bucket, Key=s3_key)
     except ClientError as e:
         logger.warning("Failed to delete S3 object %s: %s", s3_key, e)
+
+
+def copy_object(src_key: str, dst_key: str) -> None:
+    """Server-side S3 copy — no data transfer, essentially free API call."""
+    try:
+        _s3_client().copy_object(
+            Bucket=settings.s3_bucket,
+            CopySource={"Bucket": settings.s3_bucket, "Key": src_key},
+            Key=dst_key,
+        )
+    except ClientError as e:
+        logger.error("S3 copy failed %s → %s: %s", src_key, dst_key, e)
+        raise

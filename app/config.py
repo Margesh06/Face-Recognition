@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     # weak/missing centroid matches (new people, profile-heavy clusters, cross-pose mismatches).
     strong_centroid_threshold: float = 0.65
 
+    # Batch extraction (Fix B)
+    extract_batch_size: int = 8   # photos per extract_faces_batch_task; 8 fills GPU well
+
     # API
     secret_key: str = "change-me-in-production"
     api_prefix: str = "/api/v1"

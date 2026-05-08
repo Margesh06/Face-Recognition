@@ -17,7 +17,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-import cv2
 import numpy as np
 from celery import Celery
 from celery.schedules import crontab
@@ -35,11 +34,11 @@ from app.core.clustering import (
     _local_merge_check,
     _compact_soft_merges,
 )
-from app.core.face_extractor import extract_faces
+from app.core.face_extractor import extract_faces, extract_faces_batch_optimized
 from app.core.vector_search import get_vector_backend
 from app.db import get_sync_session
 from app.models import Cluster, Face, Photo
-from app.storage.s3 import download_bytes, upload_bytes
+from app.storage.s3 import copy_object, download_bytes, upload_bytes
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -51,41 +50,6 @@ def _chunks(lst, n):
     """Yield successive n-sized chunks from lst."""
     for i in range(0, len(lst), n):
         yield lst[i:i + n]
-
-
-def _upload_cluster_avatar(cluster_id: str, best_face_id: str) -> Optional[str]:
-    """
-    Download best face's photo, crop using stored bbox, upload to S3. Returns s3 key.
-    Opens its own session so this is safe to call from ThreadPoolExecutor threads.
-    """
-    with get_sync_session() as session:
-        face_row = session.get(Face, uuid.UUID(best_face_id))
-        if not face_row:
-            return None
-        photo_row = session.get(Photo, face_row.photo_id)
-        if not photo_row:
-            return None
-        s3_key = photo_row.s3_key
-        bbox = (face_row.bbox_x, face_row.bbox_y, face_row.bbox_w, face_row.bbox_h)
-    # Session closed — all S3/CPU work happens outside the session
-    image_bytes = download_bytes(s3_key)
-    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        return None
-    h, w = img.shape[:2]
-    margin = 20
-    x1 = max(0, int(bbox[0] * w) - margin)
-    y1 = max(0, int(bbox[1] * h) - margin)
-    x2 = min(w, int((bbox[0] + bbox[2]) * w) + margin)
-    y2 = min(h, int((bbox[1] + bbox[3]) * h) + margin)
-    crop = img[y1:y2, x1:x2]
-    if crop.size == 0:
-        return None
-    crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
-    _, crop_bytes = cv2.imencode(".jpg", crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    key = f"avatars/{cluster_id}.jpg"
-    upload_bytes(bytes(crop_bytes), key, "image/jpeg")
-    return key
 
 
 # ── Celery app ────────────────────────────────────────────────────────────────
@@ -106,6 +70,7 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_routes={
         "app.workers.celery_app.extract_faces_task":        {"queue": "extract"},
+        "app.workers.celery_app.extract_faces_batch_task":  {"queue": "extract"},
         "app.workers.celery_app.cluster_and_assign_task":   {"queue": "cluster"},
         "app.workers.celery_app.nightly_recluster_all":     {"queue": "cluster"},
         "app.workers.celery_app.nightly_recluster_event":   {"queue": "cluster"},
@@ -154,6 +119,8 @@ def extract_faces_task(self, photo_id: str) -> dict:
                 db.commit()
                 return {"photo_id": photo_id, "face_count": 0, "error": result.error}
 
+            # Collect face_ids + crop bytes so we can upload temp crops after session closes
+            face_crop_uploads: list[tuple[str, bytes]] = []
             new_face_ids = []
             for det in result.faces:
                 face_id = str(uuid.uuid4())
@@ -177,6 +144,8 @@ def extract_faces_task(self, photo_id: str) -> dict:
                 )
                 db.add(face)
                 new_face_ids.append((face_id, det.embedding))
+                if det.face_crop_bytes:
+                    face_crop_uploads.append((face_id, det.face_crop_bytes))
 
             photo.status = "done"
             photo.face_count = len(result.faces)
@@ -184,13 +153,20 @@ def extract_faces_task(self, photo_id: str) -> dict:
             photo.height = result.image_height
             db.commit()
 
+        # Upload 160×160 face crops to temp-crops/ for later avatar promotion.
+        # Runs outside the DB session; small files so sequential is fine.
+        for face_id, crop_bytes in face_crop_uploads:
+            try:
+                upload_bytes(crop_bytes, f"temp-crops/{str(event_id)}/{face_id}.jpg", "image/jpeg")
+            except Exception:
+                logger.warning("Temp crop upload failed for face %s", face_id)
+
         # Atomically decrement Redis counter; trigger clustering when all photos done.
         # Counter is initialised by upload_photos() in main.py before tasks are queued.
         remaining = _redis.decr(f"photo-remaining:{str(event_id)}")
         if remaining == 0:
             logger.info("All photos done for event %s — triggering clustering", event_id)
             cluster_and_assign_task.apply_async(args=[str(event_id)], queue="cluster")
-            _RECLUSTER_COUNTDOWN = 600   # seconds — wait for online clustering to finish
             lock_key = f"recluster-lock:{str(event_id)}"
             if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
                 nightly_recluster_event.apply_async(
@@ -205,6 +181,166 @@ def extract_faces_task(self, photo_id: str) -> dict:
 
 
 _redis = redis_client.from_url(settings.redis_url)
+_RECLUSTER_COUNTDOWN = 600  # seconds — wait for online clustering to finish
+
+
+# ── Task 1b: Batch face extraction (N photos per task) ───────────────────────
+
+@celery_app.task(
+    name="app.workers.celery_app.extract_faces_batch_task",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=60,
+    acks_late=True,
+)
+def extract_faces_batch_task(self, photo_ids: list) -> dict:
+    """
+    Download N photos → GPU-batched InsightFace → persist all Face rows.
+
+    Improvements over N individual extract_faces_task calls:
+      - Fix B: N photos per task → 1/N task overhead (Redis, broker, worker dispatch)
+      - Fix C: single ArcFace ONNX call for all faces across N images (8-20x GPU util)
+      - Fix A: temp crops uploaded in parallel; single DECRBY(N) to Redis
+    """
+    n = len(photo_ids)
+    try:
+        # Step 1: fetch photo metadata + mark as processing in one session
+        with get_sync_session() as db:
+            rows = db.execute(
+                select(Photo.id, Photo.s3_key, Photo.event_id)
+                .where(Photo.id.in_([uuid.UUID(pid) for pid in photo_ids]))
+            ).all()
+            s3_keys = {str(r.id): r.s3_key for r in rows}
+            event_id = rows[0].event_id if rows else None
+            if not event_id:
+                return {"error": "photos not found", "photo_ids": photo_ids}
+            db.execute(
+                Photo.__table__.update()
+                .where(Photo.id.in_([uuid.UUID(pid) for pid in photo_ids]))
+                .values(status="processing")
+            )
+            db.commit()
+
+        # Step 2: parallel S3 downloads
+        def _download(pid: str) -> tuple:
+            key = s3_keys.get(pid)
+            if not key:
+                return pid, None
+            try:
+                return pid, download_bytes(key)
+            except Exception as e:
+                logger.warning("S3 download failed for %s: %s", pid, e)
+                return pid, None
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            dl_futures = {executor.submit(_download, pid): pid for pid in photo_ids}
+            image_data: dict[str, Optional[bytes]] = {}
+            for future in as_completed(dl_futures):
+                pid, img_bytes = future.result()
+                image_data[pid] = img_bytes
+
+        # Step 3: GPU-batched inference
+        valid_items = [(pid, image_data[pid]) for pid in photo_ids if image_data.get(pid)]
+        failed_ids = [pid for pid in photo_ids if not image_data.get(pid)]
+
+        results_map: dict[str, object] = {}
+        if valid_items:
+            batch_results = extract_faces_batch_optimized(valid_items)
+            for r in batch_results:
+                results_map[r.photo_id] = r
+
+        # Step 4: assign face_ids, collect crops for parallel upload
+        all_face_rows: list[tuple[str, str, object]] = []  # (photo_id, face_id, det)
+        all_crop_uploads: list[tuple[str, bytes]] = []     # (face_id, crop_bytes)
+        photo_stats: dict[str, dict] = {}
+
+        for pid in photo_ids:
+            result = results_map.get(pid)
+            if not result or result.error:
+                photo_stats[pid] = {"status": "failed", "face_count": 0, "width": 0, "height": 0}
+                continue
+            photo_stats[pid] = {
+                "status": "done",
+                "face_count": len(result.faces),
+                "width": result.image_width,
+                "height": result.image_height,
+            }
+            for det in result.faces:
+                face_id = str(uuid.uuid4())
+                all_face_rows.append((pid, face_id, det))
+                if det.face_crop_bytes:
+                    all_crop_uploads.append((face_id, det.face_crop_bytes))
+
+        for pid in failed_ids:
+            photo_stats[pid] = {"status": "failed", "face_count": 0, "width": 0, "height": 0}
+
+        # Step 5: upload temp crops in parallel (outside DB session)
+        if all_crop_uploads:
+            def _upload_crop(face_id: str, crop_bytes: bytes) -> None:
+                upload_bytes(crop_bytes, f"temp-crops/{str(event_id)}/{face_id}.jpg", "image/jpeg")
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                crop_futs = [executor.submit(_upload_crop, fid, cb) for fid, cb in all_crop_uploads]
+                for fut in as_completed(crop_futs):
+                    try:
+                        fut.result()
+                    except Exception:
+                        logger.warning("Temp crop upload failed in batch task")
+
+        # Step 6: bulk INSERT face rows + bulk UPDATE photo rows
+        with get_sync_session() as db:
+            for photo_id, face_id, det in all_face_rows:
+                db.add(Face(
+                    id=uuid.UUID(face_id),
+                    photo_id=uuid.UUID(photo_id),
+                    event_id=event_id,
+                    cluster_id=None,
+                    bbox_x=det.bbox[0],
+                    bbox_y=det.bbox[1],
+                    bbox_w=det.bbox[2],
+                    bbox_h=det.bbox[3],
+                    detection_score=det.detection_score,
+                    embedding=det.embedding.tolist(),
+                    is_low_quality=det.is_low_quality,
+                    blur_score=det.blur_score,
+                    brightness=det.brightness,
+                    age_estimate=det.age_estimate,
+                    gender_estimate=det.gender_estimate,
+                    pose_yaw=det.pose_yaw,
+                ))
+
+            for pid, stats in photo_stats.items():
+                db.execute(
+                    text(
+                        "UPDATE photos SET status=:s, face_count=:fc, width=:w, height=:h "
+                        "WHERE id=:id"
+                    ),
+                    {
+                        "s": stats["status"], "fc": stats["face_count"],
+                        "w": stats["width"], "h": stats["height"],
+                        "id": uuid.UUID(pid),
+                    },
+                )
+
+            db.commit()
+
+        # Step 7: single DECRBY(N) — trigger clustering when counter hits 0
+        remaining = _redis.decrby(f"photo-remaining:{str(event_id)}", n)
+        if remaining <= 0:
+            logger.info("All photos done for event %s — triggering clustering", event_id)
+            cluster_and_assign_task.apply_async(args=[str(event_id)], queue="cluster")
+            lock_key = f"recluster-lock:{str(event_id)}"
+            if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
+                nightly_recluster_event.apply_async(
+                    args=[str(event_id)], queue="cluster", countdown=_RECLUSTER_COUNTDOWN
+                )
+
+        total_faces = sum(s["face_count"] for s in photo_stats.values())
+        return {"photo_ids": photo_ids, "total_faces": total_faces, "batch_size": n}
+
+    except Exception as exc:
+        logger.exception("extract_faces_batch_task failed photo_ids=%s", photo_ids)
+        raise self.retry(exc=exc)
 
 
 # ── Task 2: Cluster faces in event and assign to global clusters ──────────────
@@ -592,25 +728,29 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
 
             db.commit()
 
-        # ── Upload cluster avatars in parallel (Fix 1) ───────────────────────
-        # One S3 upload per NEW cluster only (not per face). Runs after commit so
-        # face/photo rows are visible. Each thread opens its own session.
+        # ── Promote cluster avatars via server-side S3 copy (Fix A) ─────────
+        # copy_object is free (no data transfer): temp-crops/{event_id}/{face_id}.jpg
+        # → avatars/{cluster_id}.jpg.  Crops were written during extraction so no
+        # re-download of the original photo is needed.
         if best_face_per_cluster:
+            avatar_copies = [
+                (f"temp-crops/{event_id}/{fid_score[0]}.jpg", f"avatars/{cid}.jpg", cid)
+                for cid, fid_score in best_face_per_cluster.items()
+                if fid_score[0] is not None
+            ]
             avatar_keys: dict[str, str] = {}
-            with ThreadPoolExecutor(max_workers=8) as executor:
+            with ThreadPoolExecutor(max_workers=16) as executor:
                 futures = {
-                    executor.submit(_upload_cluster_avatar, cid, fid_score[0]): cid
-                    for cid, fid_score in best_face_per_cluster.items()
-                    if fid_score[0] is not None
+                    executor.submit(copy_object, src, dst): cid
+                    for src, dst, cid in avatar_copies
                 }
                 for future in as_completed(futures):
                     cid = futures[future]
                     try:
-                        key = future.result()
-                        if key:
-                            avatar_keys[cid] = key
+                        future.result()
+                        avatar_keys[cid] = f"avatars/{cid}.jpg"
                     except Exception:
-                        logger.exception("Avatar upload failed for cluster %s", cid)
+                        logger.exception("Avatar copy failed for cluster %s", cid)
 
             if avatar_keys:
                 with get_sync_session() as db:
