@@ -1,0 +1,33 @@
+FROM nvidia/cuda:11.8.0-cudnn8-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y \
+    python3.11 python3-pip libgl1 libglib2.0-0 wget unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    insightface==0.7.3 \
+    onnxruntime-gpu==1.17.1 \
+    opencv-python-headless==4.10.0.84 \
+    numpy==1.26.4 \
+    pillow==10.4.0 \
+    boto3==1.35.25 \
+    psycopg2-binary==2.9.9 \
+    "sqlalchemy==2.0.35" \
+    "pgvector==0.8.0" \
+    "redis==5.1.1" \
+    "celery[redis]==5.4.0" \
+    "pydantic-settings==2.5.2"
+
+# Pre-bake buffalo_l model — eliminates cold-start model download
+RUN mkdir -p /root/.insightface/models && \
+    wget -q https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip \
+         -O /tmp/buffalo_l.zip && \
+    unzip -q /tmp/buffalo_l.zip -d /root/.insightface/models/ && \
+    rm /tmp/buffalo_l.zip
+
+COPY app/ ./app/
+
+ENTRYPOINT ["python", "-m", "app.batch_inference"]

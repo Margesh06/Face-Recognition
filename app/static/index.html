@@ -59,6 +59,7 @@
   .cluster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin-top: 16px; }
   .cluster-card { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px; text-align: center; cursor: pointer; transition: box-shadow .15s; }
   .cluster-card:hover { box-shadow: 0 2px 10px rgba(99,102,241,.15); border-color: #a5b4fc; }
+  .cluster-card.selected { background: #eef2ff; border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99,102,241,.3); }
   .cluster-card img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; margin-bottom: 8px; border: 2px solid #e0e7ff; }
   .cluster-card .avatar-placeholder { width: 72px; height: 72px; border-radius: 50%; background: #e0e7ff; display: flex; align-items: center; justify-content: center; margin: 0 auto 8px; font-size: 28px; }
   .cluster-card .name { font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -68,6 +69,20 @@
   .event-group { margin-bottom: 28px; }
   .event-group h3 { font-size: 14px; font-weight: 600; color: #6366f1; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
   .event-group .count { background: #e0e7ff; color: #4338ca; font-size: 11px; padding: 2px 8px; border-radius: 10px; }
+
+  /* Progress bar */
+  .progress-wrap { background: #e5e7eb; border-radius: 999px; height: 10px; margin: 10px 0 6px; overflow: hidden; }
+  .progress-fill { height: 100%; background: #6366f1; border-radius: 999px; transition: width .3s; }
+
+  /* Upload status panel */
+  .status-panel { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px 20px; margin-top: 16px; }
+  .status-panel .phase { font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 10px; }
+  .status-row { display: grid; grid-template-columns: 160px auto; gap: 8px; font-size: 13px; color: #6b7280; padding: 3px 0; width: fit-content; }
+  .status-row strong { color: #111; text-align: left; }
+  .stage-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-left: 8px; }
+  .stage-extracting { background: #fef9c3; color: #854d0e; }
+  .stage-clustering { background: #e0e7ff; color: #3730a3; }
+  .stage-done       { background: #dcfce7; color: #166534; }
 
   /* Selfie preview */
   .selfie-preview { width: 120px; height: 120px; border-radius: 50%; object-fit: cover; border: 3px solid #e0e7ff; display: block; margin: 12px 0; }
@@ -80,6 +95,11 @@
 
   .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
   .divider { border: none; border-top: 1px solid #e5e7eb; margin: 20px 0; }
+
+  /* Browse side-by-side layout */
+  .browse-layout { display: flex; gap: 20px; align-items: flex-start; }
+  .browse-layout .people-col { flex: 0 0 360px; }
+  .browse-layout .gallery-col { flex: 1; min-width: 0; }
 </style>
 </head>
 <body>
@@ -101,18 +121,48 @@
   <div class="pane active" id="pane-upload">
     <div class="card">
       <h2>Upload Photos to an Event</h2>
-      <div class="row">
-        <div class="field">
-          <label>Event Slug</label>
-          <input type="text" id="uploadSlug" placeholder="e.g. run-2024-mumbai">
+
+      <!-- Form -->
+      <div id="uploadForm">
+        <label>Event Slug</label>
+        <input type="text" id="uploadSlug" placeholder="e.g. run-2024-mumbai">
+        <br><br>
+        <label>Photos <span style="font-weight:400;color:#9ca3af">(supports 100,000+ files)</span></label>
+        <input type="file" id="uploadFiles" multiple accept="image/jpeg,image/png,image/webp,image/heic">
+        <br><br>
+        <button onclick="startBulkUpload()" id="uploadBtn">Upload</button>
+        <div id="uploadMsg"></div>
+      </div>
+
+      <!-- Progress (shown during upload) -->
+      <div id="uploadProgress" style="display:none">
+        <div class="status-panel">
+          <div class="phase" id="progressPhase">Preparing...</div>
+          <div class="progress-wrap"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+          <div style="font-size:12px;color:#6b7280;margin-bottom:10px" id="progressLabel"></div>
+          <div class="status-row"><span>Selected</span><strong id="statTotal">—</strong></div>
+          <div class="status-row"><span>Duplicates skipped</span><strong id="statDupes">—</strong></div>
+          <div class="status-row"><span>New to upload</span><strong id="statNew">—</strong></div>
+          <div class="status-row"><span>Uploaded to S3</span><strong id="statUploaded">—</strong></div>
+          <div class="status-row"><span>Still uploading</span><strong id="statRemaining">—</strong></div>
+          <div class="status-row"><span>Failed</span><strong id="statFailed">—</strong></div>
         </div>
       </div>
-      <br>
-      <label>Photos (select multiple)</label>
-      <input type="file" id="uploadFiles" multiple accept="image/jpeg,image/png,image/webp">
-      <br><br>
-      <button onclick="uploadPhotos()" id="uploadBtn">Upload</button>
-      <div id="uploadMsg"></div>
+    </div>
+
+    <!-- Processing status (shown after S3 upload, while workers run) -->
+    <div class="card" id="processingCard" style="display:none">
+      <h2>Processing <span class="stage-badge" id="stageBadge"></span></h2>
+      <div class="status-panel">
+        <div class="progress-wrap"><div class="progress-fill" id="extractFill" style="width:0%"></div></div>
+        <div style="font-size:12px;color:#6b7280;margin-bottom:10px" id="extractLabel"></div>
+        <div class="status-row"><span>Photos registered</span><strong id="pTotal">—</strong></div>
+        <div class="status-row"><span>Extraction done</span><strong id="pDone">—</strong></div>
+        <div class="status-row"><span>Still in queue</span><strong id="pPending">—</strong></div>
+        <div class="status-row"><span>Faces found so far</span><strong id="pFaces">—</strong></div>
+        <div class="status-row"><span>People identified</span><strong id="pClusters">—</strong></div>
+      </div>
+      <div id="processingMsg" style="margin-top:12px"></div>
     </div>
   </div>
 
@@ -129,23 +179,29 @@
       <div id="browseMsg"></div>
     </div>
 
-    <!-- People / Clusters -->
-    <div class="card" id="clustersSection" style="display:none">
-      <div class="section-header">
-        <h2>People Detected</h2>
-        <span id="clusterCount" style="font-size:13px;color:#6b7280"></span>
+    <div class="browse-layout">
+      <!-- People / Clusters -->
+      <div class="people-col">
+        <div class="card" id="clustersSection" style="display:none">
+          <div class="section-header">
+            <h2>People Detected</h2>
+            <span id="clusterCount" style="font-size:13px;color:#6b7280"></span>
+          </div>
+          <div class="cluster-grid" id="clustersGrid" style="grid-template-columns: repeat(auto-fill, minmax(100px, 1fr))"></div>
+        </div>
       </div>
-      <div class="cluster-grid" id="clustersGrid"></div>
-    </div>
 
-    <!-- Photos -->
-    <div class="card" id="gallerySection" style="display:none">
-      <div class="section-header">
-        <h2 id="galleryTitle">All Photos</h2>
-        <span id="galleryCount" style="font-size:13px;color:#6b7280"></span>
+      <!-- Photos -->
+      <div class="gallery-col">
+        <div class="card" id="gallerySection" style="display:none">
+          <div class="section-header">
+            <h2 id="galleryTitle">All Photos</h2>
+            <span id="galleryCount" style="font-size:13px;color:#6b7280"></span>
+          </div>
+          <div class="photo-grid" id="photoGrid"></div>
+          <div class="pagination" id="pagination"></div>
+        </div>
       </div>
-      <div class="photo-grid" id="photoGrid"></div>
-      <div class="pagination" id="pagination"></div>
     </div>
   </div>
 
@@ -216,33 +272,252 @@ function photoCard(photo) {
   return `<div class="photo-card">${inner}${badge}</div>`;
 }
 
-// ── TAB 1: Upload ──────────────────────────────────────────────────────────
-async function uploadPhotos() {
-  const slug = document.getElementById('uploadSlug').value.trim();
-  const files = document.getElementById('uploadFiles').files;
-  if (!slug) return setMsg('uploadMsg', 'Enter an event slug.', 'error');
+// ── TAB 1: Bulk Upload (presigned URL flow) ────────────────────────────────
+
+// Safe API error message extractor — handles non-JSON responses (e.g. 500 "Internal Server Error")
+async function apiErrMsg(response, fallback) {
+  try { const d = await response.clone().json(); return d.detail || fallback; } catch (_) {}
+  try { return (await response.text()).slice(0, 200) || fallback; } catch (_) {}
+  return fallback;
+}
+
+// Compute SHA-256 hex for a File using WebCrypto
+async function sha256hex(file) {
+  const buf = await file.arrayBuffer();
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Run up to `limit` async tasks in parallel
+async function withConcurrency(items, fn, limit = 10) {
+  const results = new Array(items.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      const i = idx++;
+      results[i] = await fn(items[i], i);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+function setProgress(pct, phase, label) {
+  document.getElementById('progressFill').style.width = pct + '%';
+  if (phase) document.getElementById('progressPhase').textContent = phase;
+  if (label !== undefined) document.getElementById('progressLabel').textContent = label;
+}
+
+function updateStats({ total, uploaded, dupes, newCount, failed }) {
+  if (total    !== undefined) document.getElementById('statTotal').textContent     = total.toLocaleString();
+  if (dupes    !== undefined) document.getElementById('statDupes').textContent     = dupes.toLocaleString();
+  if (newCount !== undefined) document.getElementById('statNew').textContent       = newCount.toLocaleString();
+  if (uploaded !== undefined) {
+    document.getElementById('statUploaded').textContent  = uploaded.toLocaleString();
+    const newVal = parseInt(document.getElementById('statNew').textContent.replace(/,/g,'')) || 0;
+    const rem = Math.max(0, newVal - uploaded);
+    document.getElementById('statRemaining').textContent = rem.toLocaleString();
+  }
+  if (failed   !== undefined) document.getElementById('statFailed').textContent   = failed.toLocaleString();
+}
+
+let _pollTimer = null;
+let _lastSlug = '';
+let _cumTotal = 0, _cumUploaded = 0, _cumDupes = 0, _cumFailed = 0;
+
+async function startBulkUpload() {
+  const slug  = document.getElementById('uploadSlug').value.trim();
+  const files = Array.from(document.getElementById('uploadFiles').files);
+  if (!slug)        return setMsg('uploadMsg', 'Enter an event slug.', 'error');
   if (!files.length) return setMsg('uploadMsg', 'Select at least one photo.', 'error');
 
-  const btn = document.getElementById('uploadBtn');
-  btn.disabled = true;
-  setMsg('uploadMsg', spinner(`Uploading ${files.length} photo(s)...`), 'info');
+  // Reset cumulative counters when event slug changes
+  if (slug !== _lastSlug) {
+    _cumTotal = 0; _cumUploaded = 0; _cumDupes = 0; _cumFailed = 0;
+    _lastSlug = slug;
+  }
 
-  const fd = new FormData();
-  for (const f of files) fd.append('files', f);
+  // Show progress panel
+  document.getElementById('uploadProgress').style.display = '';
+  document.getElementById('processingCard').style.display = 'none';
+  setMsg('uploadMsg', '', '');
+
+  const BATCH   = 5000;   // items per /prepare and /confirm call
+  const S3_CONC = 15;     // concurrent S3 PUTs
+  const HASH_CONC = 20;   // concurrent hash computations
+
+  const totalFiles = files.length;
+  let uploadedOk  = 0;
+  let dupesFound  = 0;
+  let failedCount = 0;
+
+  _cumTotal += totalFiles;
+  updateStats({ total: _cumTotal, uploaded: _cumUploaded, dupes: _cumDupes,
+                newCount: _cumTotal - _cumDupes, failed: _cumFailed });
 
   try {
-    const r = await fetch(`${API}/api/v1/events/${slug}/photos`, { method: 'POST', body: fd });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.detail || JSON.stringify(data));
-    setMsg('uploadMsg',
-      `✅ Uploaded <strong>${data.uploaded}</strong> photo(s) to <strong>${slug}</strong>. Queued for face extraction.`,
-      'success');
+    // ── Phase 1: Compute SHA-256 hashes ─────────────────────────────────
+    setProgress(0, 'Computing checksums...', `0 / ${totalFiles.toLocaleString()}`);
+    let hashed = 0;
+    const fileMetadata = await withConcurrency(files, async (file) => {
+      const hash = await sha256hex(file);
+      hashed++;
+      setProgress(
+        Math.round(hashed / totalFiles * 20),
+        'Computing checksums...',
+        `${hashed.toLocaleString()} / ${totalFiles.toLocaleString()}`
+      );
+      return {
+        file,
+        content_hash: hash,
+        filename: file.name,
+        file_size: file.size,
+        content_type: file.type || 'image/jpeg',
+      };
+    }, HASH_CONC);
+
+    // ── Phase 2: Prepare (dedup check + get presigned URLs) ─────────────
+    setProgress(20, 'Checking for duplicates...', '');
+    const toUpload = [];   // {file, photo_id, upload_url, s3_key, content_hash, filename, file_size, content_type}
+
+    for (let i = 0; i < fileMetadata.length; i += BATCH) {
+      const batch = fileMetadata.slice(i, i + BATCH);
+      const body  = batch.map(({ filename, content_hash, file_size, content_type }) =>
+        ({ filename, content_hash, file_size, content_type })
+      );
+      const r    = await fetch(`${API}/api/v1/events/${slug}/photos/prepare`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!r.ok) throw new Error(await apiErrMsg(r, 'Prepare failed'));
+      const data = await r.json();
+
+      dupesFound += data.duplicate_count;
+      _cumDupes  += data.duplicate_count;
+      data.items.forEach((item, j) => {
+        if (item.status === 'new') {
+          const meta = batch[j];
+          toUpload.push({ ...meta, photo_id: item.photo_id, upload_url: item.upload_url, s3_key: item.s3_key });
+        }
+      });
+      updateStats({ total: _cumTotal, dupes: _cumDupes, newCount: _cumTotal - _cumDupes });
+    }
+
+    if (!toUpload.length) {
+      setProgress(100, 'All photos already uploaded!', `${dupesFound.toLocaleString()} duplicates skipped`);
+      updateStats({ uploaded: 0 });
+      startPolling(slug);
+      return;
+    }
+
+    // ── Phase 3: Upload directly to S3 ──────────────────────────────────
+    const confirmed = [];
+    let s3Done = 0;
+    const uploadStart = Date.now();
+
+    setProgress(25, 'Uploading to S3...', `0 / ${toUpload.length.toLocaleString()}`);
+
+    await withConcurrency(toUpload, async (item) => {
+      try {
+        const r = await fetch(item.upload_url, {
+          method: 'PUT',
+          headers: { 'Content-Type': item.content_type },
+          body: item.file,
+        });
+        if (r.ok) {
+          confirmed.push(item);
+          uploadedOk++; _cumUploaded++;
+        } else {
+          const txt = await r.text().catch(() => '');
+          console.error(`S3 PUT failed [${r.status}] ${item.filename}:`, txt);
+          failedCount++; _cumFailed++;
+        }
+      } catch (err) {
+        console.error(`S3 PUT error ${item.filename}:`, err.message);
+        failedCount++; _cumFailed++;
+      }
+      s3Done++;
+      const pct = 25 + Math.round(s3Done / toUpload.length * 60);
+      const elapsed = (Date.now() - uploadStart) / 1000;
+      const rate    = s3Done / elapsed;
+      const etaSec  = rate > 0 ? Math.round((toUpload.length - s3Done) / rate) : null;
+      const etaStr  = etaSec !== null ? ` · ~${etaSec < 60 ? etaSec + 's' : Math.round(etaSec/60) + 'min'} left` : '';
+      setProgress(pct, 'Uploading to S3...', `${s3Done.toLocaleString()} / ${toUpload.length.toLocaleString()}${etaStr}`);
+      updateStats({ uploaded: _cumUploaded, failed: _cumFailed });
+    }, S3_CONC);
+
+    // ── Phase 4: Confirm (register DB rows + queue tasks) ────────────────
+    setProgress(88, 'Registering photos...', '');
+    for (let i = 0; i < confirmed.length; i += BATCH) {
+      const batch = confirmed.slice(i, i + BATCH).map(item => ({
+        photo_id: item.photo_id, s3_key: item.s3_key, content_hash: item.content_hash,
+        original_name: item.filename, file_size: item.file_size, content_type: item.content_type,
+      }));
+      const r = await fetch(`${API}/api/v1/events/${slug}/photos/confirm`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(batch),
+      });
+      if (!r.ok) throw new Error(await apiErrMsg(r, 'Confirm failed'));
+    }
+
+    if (failedCount > 0 && uploadedOk === 0) {
+      setProgress(100, '❌ All uploads failed — check S3 CORS config', 'Open browser DevTools → Console for details');
+      setMsg('uploadMsg', '❌ S3 rejected all uploads. Most likely cause: CORS not configured on the bucket. See browser console (F12) for the exact error.', 'error');
+      return;
+    }
+    const failNote = failedCount > 0 ? ` · ${failedCount} failed` : '';
+    setProgress(100, 'Upload complete ✓', `${uploadedOk.toLocaleString()} uploaded · ${dupesFound.toLocaleString()} duplicates skipped${failNote}`);
     document.getElementById('uploadFiles').value = '';
+
   } catch (e) {
     setMsg('uploadMsg', `❌ ${e.message}`, 'error');
-  } finally {
-    btn.disabled = false;
+    return;
   }
+
+  // ── Phase 5: Poll processing status ─────────────────────────────────
+  startPolling(slug);
+}
+
+function startPolling(slug) {
+  document.getElementById('processingCard').style.display = '';
+  if (_pollTimer) clearInterval(_pollTimer);
+  _pollTimer = setInterval(() => pollStatus(slug), 4000);
+  pollStatus(slug);
+}
+
+async function pollStatus(slug) {
+  try {
+    const r = await fetch(`${API}/api/v1/events/${slug}/upload-status`);
+    if (!r.ok) return;
+    const d = await r.json();
+
+    const done = d.total - d.pending - d.processing;
+    const pct  = d.total > 0 ? Math.round(done / d.total * 100) : 0;
+
+    document.getElementById('extractFill').style.width  = pct + '%';
+    document.getElementById('extractLabel').textContent =
+      `${done.toLocaleString()} / ${d.total.toLocaleString()} photos processed (${pct}%)`;
+    document.getElementById('pTotal').textContent    = d.total.toLocaleString();
+    document.getElementById('pDone').textContent     = done.toLocaleString();
+    document.getElementById('pPending').textContent  = (d.pending + d.processing).toLocaleString();
+    document.getElementById('pFaces').textContent    = d.faces_found.toLocaleString();
+    document.getElementById('pClusters').textContent = d.clusters_found > 0
+      ? d.clusters_found.toLocaleString() : 'clustering in progress...';
+
+    const badge = document.getElementById('stageBadge');
+    const stageMap = { extracting: ['Extracting faces', 'stage-extracting'],
+                       clustering: ['Identifying people', 'stage-clustering'],
+                       done:       ['Done ✓', 'stage-done'] };
+    const [label, cls] = stageMap[d.stage] || ['Processing', 'stage-extracting'];
+    badge.textContent  = label;
+    badge.className    = `stage-badge ${cls}`;
+
+    if (d.stage === 'done') {
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+      setMsg('processingMsg',
+        `✅ Done! <strong>${d.clusters_found}</strong> people identified from <strong>${d.total}</strong> photos. Switch to <strong>Browse Event</strong> to view results.`,
+        'success');
+    }
+  } catch {}
 }
 
 // ── TAB 2: Browse ──────────────────────────────────────────────────────────
@@ -265,7 +540,7 @@ async function loadEvent() {
 async function loadClusters(slug) {
   try {
     const r = await fetch(`${API}/api/v1/events/${slug}/clusters`);
-    if (!r.ok) throw new Error((await r.json()).detail);
+    if (!r.ok) throw new Error(await apiErrMsg(r, 'Request failed'));
     const clusters = await r.json();
 
     const grid = document.getElementById('clustersGrid');
@@ -275,7 +550,7 @@ async function loadClusters(slug) {
       grid.innerHTML = '<p style="font-size:13px;color:#9ca3af">No clusters yet — workers may still be processing.</p>';
     } else {
       grid.innerHTML = clusters.map(c => `
-        <div class="cluster-card" onclick="loadPersonGallery('${c.id}', '${(c.display_name||'Person').replace(/'/g,"\\'")}')">
+        <div class="cluster-card" onclick="loadPersonGallery('${c.id}', '${(c.display_name||'Person').replace(/'/g,"\\'")}', this)">
           ${c.avatar_url
             ? `<img src="${c.avatar_url}" alt="">`
             : `<div class="avatar-placeholder">👤</div>`}
@@ -293,7 +568,7 @@ async function loadClusters(slug) {
 async function loadGallery(slug, page) {
   try {
     const r = await fetch(`${API}/api/v1/events/${slug}/gallery?page=${page}&page_size=24`);
-    if (!r.ok) throw new Error((await r.json()).detail);
+    if (!r.ok) throw new Error(await apiErrMsg(r, 'Request failed'));
     const data = await r.json();
 
     document.getElementById('galleryTitle').textContent = `All Photos in "${slug}"`;
@@ -321,7 +596,9 @@ function changePage(page) {
   loadGallery(browseSlugCurrent, page);
 }
 
-async function loadPersonGallery(clusterId, name) {
+async function loadPersonGallery(clusterId, name, cardEl) {
+  document.querySelectorAll('.cluster-card').forEach(c => c.classList.remove('selected'));
+  if (cardEl) cardEl.classList.add('selected');
   document.getElementById('galleryTitle').textContent = `Photos of "${name}"`;
   document.getElementById('galleryCount').textContent = 'Loading...';
   document.getElementById('photoGrid').innerHTML = `<p style="font-size:13px;color:#9ca3af">${spinner('Loading...')}</p>`;
@@ -329,7 +606,7 @@ async function loadPersonGallery(clusterId, name) {
 
   try {
     const r = await fetch(`${API}/api/v1/clusters/${clusterId}/gallery`);
-    if (!r.ok) throw new Error((await r.json()).detail);
+    if (!r.ok) throw new Error(await apiErrMsg(r, 'Request failed'));
     const data = await r.json();
 
     document.getElementById('galleryCount').textContent = `${data.total_photos} photo(s) across ${data.events.length} event(s)`;

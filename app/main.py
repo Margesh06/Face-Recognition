@@ -4,7 +4,15 @@ FastAPI application — simplified for user-level clustering.
 Key endpoints:
 
   POST /api/v1/events/{slug}/photos
-       Upload photos. Triggers face extraction → clustering automatically.
+       Upload photos (≤500 per request). Triggers face extraction → clustering automatically.
+
+  POST /api/v1/events/{slug}/photos/prepare
+       Bulk upload step 1: send [{filename, content_hash, file_size, content_type}] (≤5000).
+       Returns presigned S3 PUT URLs for new files; marks duplicates.
+
+  POST /api/v1/events/{slug}/photos/confirm
+       Bulk upload step 2: confirm which files landed in S3.
+       Creates DB rows in bulk + queues extraction. Use after browser PUTs to S3.
 
   GET  /api/v1/events/{slug}/gallery
        All photos in an event (paginated, with face cluster_ids per photo).
@@ -53,13 +61,13 @@ import redis as redis_client
 from app.config import get_settings
 from app.db import get_async_session
 from app.models import Cluster, ClusterMerge, Event, Face, Photo
-from app.storage.s3 import generate_presigned_url, upload_bytes_async
+from app.storage.s3 import generate_presigned_url, generate_presigned_put_url, upload_bytes_async
 from app.workers.celery_app import (
     cluster_and_assign_task,
     extract_faces_task,
     extract_faces_batch_task,
 )
-from app.core.face_extractor import extract_faces
+from app.core.face_extractor import extract_faces_cpu
 
 
 def _chunks(lst, n):
@@ -70,6 +78,45 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 _redis = redis_client.from_url(settings.redis_url)
+
+
+def _record_confirm_in_redis(event_id_str: str, photo_ids: list[str]) -> int:
+    """
+    Atomically update all Redis tracking keys for a confirm/upload call.
+    Uses SETNX per photo_id for idempotency — retried calls don't inflate counters.
+    Returns the number of genuinely new (not already counted) photo_ids.
+    """
+    import time
+    _7DAYS = 7 * 86400
+
+    new_photo_ids = []
+    for pid in photo_ids:
+        key = f"photocluster:processed_photo:{pid}"
+        if _redis.set(key, "1", nx=True, ex=_7DAYS):
+            new_photo_ids.append(pid)
+
+    count = len(new_photo_ids)
+    if count == 0:
+        return 0
+
+    pipe = _redis.pipeline(transaction=False)
+    # Backward-compat countdown counter
+    pipe.incrby(f"photo-remaining:{event_id_str}", count)
+    pipe.expire(f"photo-remaining:{event_id_str}", 86400)
+    # New tracking keys
+    pipe.incrby(f"photocluster:total_photos:{event_id_str}", count)
+    pipe.expire(f"photocluster:total_photos:{event_id_str}", _7DAYS)
+    pipe.set(f"photocluster:last_confirm:{event_id_str}", int(time.time()))
+    pipe.expire(f"photocluster:last_confirm:{event_id_str}", _7DAYS)
+    # Reset final-cluster dedup flags so new upload sessions re-arm
+    pipe.delete(f"photocluster:final_cluster_triggered:{event_id_str}")
+    pipe.delete(f"photocluster:final_check_scheduled:{event_id_str}")
+    # Track photos added since last final cluster (reset to 0 after each final run)
+    pipe.incrby(f"photocluster:new_photos_since_final:{event_id_str}", count)
+    pipe.expire(f"photocluster:new_photos_since_final:{event_id_str}", _7DAYS)
+    pipe.execute()
+    return count
+
 
 app = FastAPI(title="PhotoCluster API", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -135,6 +182,44 @@ class UploadResponse(BaseModel):
     queued: int
     skipped_duplicates: int
     photo_ids: list[str]
+
+
+# ── Bulk upload (presigned URL flow) ──────────────────────────────────────────
+
+class PrepareItem(BaseModel):
+    filename: str
+    content_hash: str   # SHA-256 hex — computed in browser via WebCrypto
+    file_size: int
+    content_type: str   # e.g. "image/jpeg"
+
+
+class PrepareResult(BaseModel):
+    content_hash: str
+    status: str         # "new" | "duplicate"
+    photo_id: Optional[str] = None
+    upload_url: Optional[str] = None   # presigned S3 PUT URL (only when status="new")
+    s3_key: Optional[str] = None
+
+
+class PrepareResponse(BaseModel):
+    event_slug: str
+    items: list[PrepareResult]
+    new_count: int
+    duplicate_count: int
+
+
+class ConfirmItem(BaseModel):
+    photo_id: str
+    s3_key: str
+    content_hash: str
+    original_name: str
+    file_size: int
+    content_type: str
+
+
+class ConfirmResponse(BaseModel):
+    event_slug: str
+    queued: int
 
 
 # ── Soft-merge resolution helpers ────────────────────────────────────────────
@@ -321,21 +406,136 @@ async def upload_photos(
     await asyncio.gather(*upload_coros, return_exceptions=True)
 
     if photo_ids:
-        # Initialise Redis counter BEFORE queueing tasks so workers can DECRBY safely.
-        # incrby is atomic and safe for multiple concurrent upload batches.
-        redis_key = f"photo-remaining:{str(event.id)}"
-        _redis.incrby(redis_key, len(photo_ids))
-        _redis.expire(redis_key, 86400)   # safety net: expire after 24h
-
-    # Queue photos as batches of extract_batch_size (default 8).
-    # Each batch task: parallel S3 downloads + single GPU ArcFace call + DECRBY(N).
-    for chunk in _chunks(photo_ids, settings.extract_batch_size):
-        extract_faces_batch_task.apply_async(args=[chunk], queue="extract")
+        _record_confirm_in_redis(str(event.id), photo_ids)
+        for chunk in _chunks(photo_ids, settings.extract_batch_size):
+            extract_faces_batch_task.apply_async(args=[chunk], queue="extract")
 
     skipped = len(candidates) - len(photo_ids)
     return UploadResponse(event_slug=slug, uploaded=len(photo_ids),
                           queued=len(photo_ids), skipped_duplicates=skipped,
                           photo_ids=photo_ids)
+
+
+# ── BULK UPLOAD — presigned URL flow (optimised for 100k+ photos) ─────────────
+#
+# Step 1  POST /photos/prepare   browser sends [{filename, content_hash, file_size, content_type}]
+#                                server dedupes + returns presigned S3 PUT URLs
+# Step 2  browser PUTs files directly to S3 (parallel, no server involvement)
+# Step 3  POST /photos/confirm   browser confirms which photo_ids landed in S3
+#                                server creates DB rows + queues extraction tasks
+#
+# Dashboard can send up to 5 000 items per prepare/confirm call.
+# For 100k photos: 20 prepare calls → parallel S3 PUTs → 20 confirm calls.
+
+_BULK_PREPARE_LIMIT = 5_000
+
+
+@app.post("/api/v1/events/{slug}/photos/prepare", response_model=PrepareResponse)
+async def prepare_upload(
+    slug: str,
+    items: list[PrepareItem],
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    Dedup check + presigned PUT URL generation.
+    Browser must send SHA-256 hex of each file (computed via WebCrypto before calling this).
+    """
+    if len(items) > _BULK_PREPARE_LIMIT:
+        raise HTTPException(400, f"Max {_BULK_PREPARE_LIMIT} items per prepare call")
+
+    event = await _get_or_create_event(slug, db)
+
+    # Bulk dedup: one query for all incoming hashes
+    incoming_hashes = [i.content_hash for i in items]
+    existing_hashes: set[str] = set(
+        (await db.scalars(
+            select(Photo.content_hash)
+            .where(Photo.event_id == event.id)
+            .where(Photo.content_hash.in_(incoming_hashes))
+        )).all()
+    )
+
+    results: list[PrepareResult] = []
+    seen_in_batch: set[str] = set()
+
+    for item in items:
+        h = item.content_hash
+
+        if h in existing_hashes or h in seen_in_batch:
+            results.append(PrepareResult(content_hash=h, status="duplicate"))
+            continue
+
+        ext = item.filename.rsplit(".", 1)[-1].lower() if "." in item.filename else "jpg"
+        photo_id = str(uuid.uuid4())
+        s3_key = f"events/{slug}/{h[:2]}/{h[2:4]}/{photo_id}.{ext}"
+        upload_url = generate_presigned_put_url(s3_key, item.content_type)
+
+        results.append(PrepareResult(
+            content_hash=h,
+            status="new",
+            photo_id=photo_id,
+            upload_url=upload_url,
+            s3_key=s3_key,
+        ))
+        seen_in_batch.add(h)
+
+    new_count = sum(1 for r in results if r.status == "new")
+    return PrepareResponse(
+        event_slug=slug,
+        items=results,
+        new_count=new_count,
+        duplicate_count=len(results) - new_count,
+    )
+
+
+@app.post("/api/v1/events/{slug}/photos/confirm", response_model=ConfirmResponse)
+async def confirm_upload(
+    slug: str,
+    items: list[ConfirmItem],
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    Called after browser has successfully PUT files to S3.
+    Creates Photo DB rows in bulk and queues face extraction.
+    """
+    if len(items) > _BULK_PREPARE_LIMIT:
+        raise HTTPException(400, f"Max {_BULK_PREPARE_LIMIT} items per confirm call")
+    if not items:
+        return ConfirmResponse(event_slug=slug, queued=0)
+
+    event = await _get_or_create_event(slug, db)
+
+    # Guard: skip any photo_ids already in DB (idempotent retry safety)
+    incoming_ids = [uuid.UUID(i.photo_id) for i in items]
+    existing_ids: set[str] = set(
+        str(r) for r in (await db.scalars(
+            select(Photo.id).where(Photo.id.in_(incoming_ids))
+        )).all()
+    )
+
+    photo_ids: list[str] = []
+    for item in items:
+        if item.photo_id in existing_ids:
+            continue
+        db.add(Photo(
+            id=uuid.UUID(item.photo_id),
+            event_id=event.id,
+            s3_key=item.s3_key,
+            content_hash=item.content_hash,
+            original_name=item.original_name,
+            file_size=item.file_size,
+            status="pending",
+        ))
+        photo_ids.append(item.photo_id)
+
+    await db.commit()
+
+    if photo_ids:
+        _record_confirm_in_redis(str(event.id), photo_ids)
+        for chunk in _chunks(photo_ids, settings.extract_batch_size):
+            extract_faces_batch_task.apply_async(args=[chunk], queue="extract")
+
+    return ConfirmResponse(event_slug=slug, queued=len(photo_ids))
 
 
 # ── EVENT GALLERY (flat, for browsing the event) ──────────────────────────────
@@ -695,9 +895,9 @@ async def search_by_selfie(
     if not data:
         raise HTTPException(400, "Empty file")
 
-    # InsightFace is CPU-bound — run in thread pool so API stays non-blocking
+    # CPU-only InsightFace — API server requires no GPU (selfie_search_ctx_id = -1)
     loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, extract_faces, data, "selfie")
+    result = await loop.run_in_executor(None, extract_faces_cpu, data, "selfie")
 
     if result.error:
         raise HTTPException(422, f"Could not process image: {result.error}")
@@ -740,3 +940,76 @@ async def search_by_selfie(
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+# ── EVENT UPLOAD STATUS (dashboard polling) ───────────────────────────────────
+
+class UploadStatus(BaseModel):
+    event_slug: str
+    total: int
+    pending: int        # queued, not yet picked up by worker
+    processing: int     # worker currently running
+    done: int           # extracted (succeeded or failed — no longer in queue)
+    failed: int         # extraction failed
+    faces_found: int    # total faces detected so far
+    clusters_found: int # distinct people identified so far
+    stage: str          # "uploading" | "extracting" | "clustering" | "done"
+
+
+@app.get("/api/v1/events/{slug}/upload-status", response_model=UploadStatus)
+async def upload_status(
+    slug: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    Poll this endpoint every 3–5s while photos are being processed.
+    Returns per-status photo counts + face/cluster counts so the dashboard
+    can show a live progress bar.
+    """
+    event = await _get_event(slug, db)
+
+    # Per-status counts in one query
+    rows = (await db.execute(
+        select(Photo.status, func.count(Photo.id).label("n"))
+        .where(Photo.event_id == event.id)
+        .group_by(Photo.status)
+    )).all()
+
+    counts: dict[str, int] = {r.status: r.n for r in rows}
+    total      = sum(counts.values())
+    pending    = counts.get("pending", 0)
+    processing = counts.get("processing", 0)
+    failed     = counts.get("failed", 0)
+    done       = total - pending - processing  # includes extracted + failed
+
+    faces_found = await db.scalar(
+        select(func.sum(Photo.face_count)).where(Photo.event_id == event.id)
+    ) or 0
+
+    clusters_found = await db.scalar(
+        select(func.count(distinct(Face.cluster_id)))
+        .where(Face.event_id == event.id)
+        .where(Face.cluster_id.isnot(None))
+    ) or 0
+
+    # Derive stage
+    if total == 0:
+        stage = "uploading"
+    elif pending + processing > 0:
+        stage = "extracting"
+    elif clusters_found == 0:
+        stage = "clustering"
+    else:
+        stage = "done"
+
+    return UploadStatus(
+        event_slug=slug,
+        total=total,
+        pending=pending,
+        processing=processing,
+        done=done,
+        failed=failed,
+        faces_found=int(faces_found),
+        clusters_found=int(clusters_found),
+        stage=stage,
+    )

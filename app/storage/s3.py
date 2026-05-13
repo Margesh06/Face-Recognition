@@ -65,6 +65,15 @@ async def upload_bytes_async(data: bytes, s3_key: str, content_type: str = "imag
     await loop.run_in_executor(None, upload_bytes, data, s3_key, content_type)
 
 
+def generate_presigned_put_url(s3_key: str, content_type: str, expiry: int = 3600) -> str:
+    """Generate a presigned PUT URL so the browser can upload directly to S3."""
+    return _s3_client().generate_presigned_url(
+        "put_object",
+        Params={"Bucket": settings.s3_bucket, "Key": s3_key, "ContentType": content_type},
+        ExpiresIn=expiry,
+    )
+
+
 def generate_presigned_url(s3_key: Optional[str], expiry: Optional[int] = None) -> Optional[str]:
     if not s3_key:
         return None
@@ -77,6 +86,25 @@ def generate_presigned_url(s3_key: Optional[str], expiry: Optional[int] = None) 
     except ClientError as e:
         logger.warning("Failed to generate presigned URL for %s: %s", s3_key, e)
         return None
+
+
+def delete_event_temp_crops(event_id: str) -> int:
+    """
+    Bulk-delete all temp-crops/{event_id}/ objects after clustering.
+    Uses S3 batch delete (1 000 keys per API call — free tier friendly).
+    Returns count of objects deleted.
+    """
+    s3 = _s3_client()
+    prefix = f"temp-crops/{event_id}/"
+    deleted = 0
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=settings.s3_bucket, Prefix=prefix):
+        objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+        if not objects:
+            continue
+        s3.delete_objects(Bucket=settings.s3_bucket, Delete={"Objects": objects, "Quiet": True})
+        deleted += len(objects)
+    return deleted
 
 
 def delete_object(s3_key: str) -> None:

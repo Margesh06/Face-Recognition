@@ -27,7 +27,8 @@ class Settings(BaseSettings):
 
     # InsightFace / ArcFace
     insightface_model: str = "buffalo_l"   # buffalo_l = ArcFace R100, best quality
-    insightface_ctx_id: int = 0            # -1 = CPU, 0 = GPU:0
+    insightface_ctx_id: int = 0            # -1 = CPU, 0 = GPU:0  (extraction workers only)
+    selfie_search_ctx_id: int = -1         # always CPU — API server does not need a GPU instance
     insightface_det_size: int = 640        # bump to 1280 for large group shots with small faces
     face_detection_min_score: float = 0.65 # raised — fewer false positives on dark/partial faces
     face_embed_dim: int = 512
@@ -71,6 +72,20 @@ class Settings(BaseSettings):
 
     # Batch extraction (Fix B)
     extract_batch_size: int = 8   # photos per extract_faces_batch_task; 8 fills GPU well
+
+    # AWS Batch
+    batch_enabled: bool = False
+    batch_job_queue: str = "photocluster-extraction-queue"
+    batch_job_definition: str = "photocluster-extraction"
+
+    # Incremental clustering (Batch path)
+    incremental_cluster_threshold: int = 5000   # trigger cluster every N extracted photos
+    upload_settle_seconds: int = 300            # seconds of silence after last confirm before final cluster fires
+    partial_recluster_threshold: int = 500      # new_photos < this → incremental merge; >= this → full DBSCAN recluster
+
+    # Dead-letter queue
+    dead_letter_ttl: int = 604800               # 7 days in seconds
+    max_extraction_retries: int = 3
 
     # API
     secret_key: str = "change-me-in-production"

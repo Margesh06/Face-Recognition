@@ -25,9 +25,10 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-# ── Model singleton (one per process) ────────────────────────────────────────
+# ── Model singletons (one per process) ───────────────────────────────────────
 
 _face_app: Optional[FaceAnalysis] = None
+_face_app_cpu: Optional[FaceAnalysis] = None
 
 
 def get_face_app() -> FaceAnalysis:
@@ -42,6 +43,21 @@ def get_face_app() -> FaceAnalysis:
         _face_app.prepare(ctx_id=settings.insightface_ctx_id, det_size=(s, s))
         logger.info("InsightFace model ready.")
     return _face_app
+
+
+def get_face_app_cpu() -> FaceAnalysis:
+    """CPU-only singleton used for selfie search — API server needs no GPU."""
+    global _face_app_cpu
+    if _face_app_cpu is None:
+        logger.info("Loading InsightFace model '%s' (CPU) ...", settings.insightface_model)
+        _face_app_cpu = FaceAnalysis(
+            name=settings.insightface_model,
+            providers=["CPUExecutionProvider"],
+        )
+        s = settings.insightface_det_size
+        _face_app_cpu.prepare(ctx_id=settings.selfie_search_ctx_id, det_size=(s, s))
+        logger.info("InsightFace CPU model ready.")
+    return _face_app_cpu
 
 
 # ── Result types ─────────────────────────────────────────────────────────────
@@ -71,12 +87,10 @@ class ExtractionResult:
 
 # ── Main extraction function ──────────────────────────────────────────────────
 
-def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
+def _run_extraction(fa: FaceAnalysis, image_bytes: bytes, photo_id: str) -> ExtractionResult:
     """
-    Run face detection + embedding on raw image bytes.
-
-    Returns an ExtractionResult.  On error the `faces` list is empty and
-    `error` is set to a description string.
+    Core extraction logic. Accepts an explicit FaceAnalysis instance so both
+    GPU (extraction workers) and CPU (selfie search) paths share the same code.
     """
     try:
         nparr = np.frombuffer(image_bytes, np.uint8)
@@ -87,9 +101,7 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
 
         h, w = img.shape[:2]
 
-        # InsightFace expects BGR (cv2 default) — no conversion needed
-        app = get_face_app()
-        raw_faces = app.get(img)
+        raw_faces = fa.get(img)
 
         detected: list[DetectedFace] = []
         for face in raw_faces:
@@ -189,6 +201,16 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
         logger.exception("Face extraction failed for photo %s", photo_id)
         return ExtractionResult(photo_id=photo_id, faces=[], image_width=0,
                                 image_height=0, error=str(exc))
+
+
+def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
+    """GPU extraction — used by Celery extract workers."""
+    return _run_extraction(get_face_app(), image_bytes, photo_id)
+
+
+def extract_faces_cpu(image_bytes: bytes, photo_id: str) -> ExtractionResult:
+    """CPU extraction — used by the selfie search endpoint (API needs no GPU)."""
+    return _run_extraction(get_face_app_cpu(), image_bytes, photo_id)
 
 
 # ── Batch extraction ──────────────────────────────────────────────────────────
@@ -387,7 +409,8 @@ def _extract_faces_batch_gpu(
             photo_id, len(per_image_faces[img_idx]), len(detected),
         )
         results.append(ExtractionResult(
-            photo_id=photo_id, faces=detected, image_width=w, image_height=h,
+            photo_id=photo_id, faces=detected,
+            image_width=img.shape[1], image_height=img.shape[0],
         ))
 
     return results

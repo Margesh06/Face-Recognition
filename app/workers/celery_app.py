@@ -38,13 +38,38 @@ from app.core.face_extractor import extract_faces, extract_faces_batch_optimized
 from app.core.vector_search import get_vector_backend
 from app.db import get_sync_session
 from app.models import Cluster, Face, Photo
-from app.storage.s3 import copy_object, download_bytes, upload_bytes
+from app.storage.s3 import copy_object, delete_event_temp_crops, download_bytes, upload_bytes
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
+
+def _make_thumbnail(image_bytes: bytes) -> Optional[bytes]:
+    """
+    Resize image to fit within (thumb_width × thumb_height) preserving aspect ratio.
+    Returns JPEG bytes, or None on failure.
+    """
+    try:
+        import cv2
+        import numpy as np
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        tw, th = settings.thumb_width, settings.thumb_height
+        scale = min(tw / w, th / h)
+        if scale < 1.0:                         # only downscale, never upscale
+            img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=cv2.INTER_AREA)
+        _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        return bytes(buf)
+    except Exception as exc:
+        logger.warning("Thumbnail generation failed: %s", exc)
+        return None
+
 
 def _chunks(lst, n):
     """Yield successive n-sized chunks from lst."""
@@ -69,11 +94,13 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     task_routes={
-        "app.workers.celery_app.extract_faces_task":        {"queue": "extract"},
-        "app.workers.celery_app.extract_faces_batch_task":  {"queue": "extract"},
-        "app.workers.celery_app.cluster_and_assign_task":   {"queue": "cluster"},
-        "app.workers.celery_app.nightly_recluster_all":     {"queue": "cluster"},
-        "app.workers.celery_app.nightly_recluster_event":   {"queue": "cluster"},
+        "app.workers.celery_app.extract_faces_task":                 {"queue": "extract"},
+        "app.workers.celery_app.extract_faces_batch_task":           {"queue": "extract"},
+        "app.workers.celery_app.cluster_and_assign_task":            {"queue": "cluster"},
+        "app.workers.celery_app.nightly_recluster_all":              {"queue": "cluster"},
+        "app.workers.celery_app.nightly_recluster_event":            {"queue": "cluster"},
+        "app.workers.celery_app.check_and_trigger_final_cluster":    {"queue": "cluster"},
+        "app.workers.celery_app.cleanup_event_redis_keys":           {"queue": "cluster"},
     },
     beat_schedule={
         "nightly-recluster": {
@@ -147,31 +174,68 @@ def extract_faces_task(self, photo_id: str) -> dict:
                 if det.face_crop_bytes:
                     face_crop_uploads.append((face_id, det.face_crop_bytes))
 
+            thumb_key: Optional[str] = None
+            thumb_bytes = _make_thumbnail(image_bytes)
+            if thumb_bytes:
+                thumb_key = f"thumbnails/{photo_id}.jpg"
+
             photo.status = "done"
             photo.face_count = len(result.faces)
             photo.width = result.image_width
             photo.height = result.image_height
+            if thumb_key:
+                photo.s3_thumb_key = thumb_key
             db.commit()
 
-        # Upload 160×160 face crops to temp-crops/ for later avatar promotion.
-        # Runs outside the DB session; small files so sequential is fine.
+        # Upload face crops + thumbnail outside the DB session.
         for face_id, crop_bytes in face_crop_uploads:
             try:
                 upload_bytes(crop_bytes, f"temp-crops/{str(event_id)}/{face_id}.jpg", "image/jpeg")
             except Exception:
                 logger.warning("Temp crop upload failed for face %s", face_id)
+        if thumb_key and thumb_bytes:
+            try:
+                upload_bytes(thumb_bytes, thumb_key, "image/jpeg")
+            except Exception:
+                logger.warning("Thumbnail upload failed for photo %s", photo_id)
 
-        # Atomically decrement Redis counter; trigger clustering when all photos done.
-        # Counter is initialised by upload_photos() in main.py before tasks are queued.
+        # Step 7: update counters + schedule incremental/final cluster triggers
+        _settle    = settings.upload_settle_seconds
+        _threshold = settings.incremental_cluster_threshold
+        _7DAYS     = 7 * 86400
+
+        # 7a. Increment extracted counter; check threshold boundaries
+        new_extracted = _redis.incrby(f"photocluster:extracted:{str(event_id)}", 1)
+        _redis.expire(f"photocluster:extracted:{str(event_id)}", _7DAYS)
+        prev_extracted = new_extracted - 1
+
+        # 7b. Incremental cluster at each threshold boundary
+        if _threshold > 0:
+            if (prev_extracted // _threshold) < (new_extracted // _threshold):
+                bucket_idx = int(new_extracted // _threshold)
+                dedup_key = f"photocluster:cluster_triggered:{str(event_id)}:{bucket_idx}"
+                if _redis.set(dedup_key, "1", nx=True, ex=3600):
+                    running_key = f"photocluster:cluster_running:{str(event_id)}"
+                    if _redis.exists(running_key):
+                        logger.info("Incremental cluster #%d skipped — cluster running event=%s", bucket_idx, event_id)
+                    else:
+                        cluster_and_assign_task.apply_async(args=[str(event_id)], kwargs={"final": False}, queue="cluster")
+
+        # 7c. Backward-compat countdown
         remaining = _redis.decr(f"photo-remaining:{str(event_id)}")
+
+        # 7d. Schedule settling-window final-cluster check (NX = only first task wins)
+        check_key = f"photocluster:final_check_scheduled:{str(event_id)}"
+        if _redis.set(check_key, "1", nx=True, ex=_settle + 120):
+            check_and_trigger_final_cluster.apply_async(
+                args=[str(event_id)], queue="cluster", countdown=_settle
+            )
+            logger.info("Scheduled final-cluster check for event=%s in %ds", event_id, _settle)
+
+        # 7e. Legacy immediate cluster when photo-remaining hits 0
         if remaining == 0:
-            logger.info("All photos done for event %s — triggering clustering", event_id)
-            cluster_and_assign_task.apply_async(args=[str(event_id)], queue="cluster")
-            lock_key = f"recluster-lock:{str(event_id)}"
-            if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
-                nightly_recluster_event.apply_async(
-                    args=[str(event_id)], queue="cluster", countdown=_RECLUSTER_COUNTDOWN
-                )
+            logger.info("photo-remaining=0 for event=%s — firing immediate cluster", event_id)
+            cluster_and_assign_task.apply_async(args=[str(event_id)], kwargs={"final": False}, queue="cluster")
 
         return {"photo_id": photo_id, "face_count": len(new_face_ids)}
 
@@ -181,7 +245,13 @@ def extract_faces_task(self, photo_id: str) -> dict:
 
 
 _redis = redis_client.from_url(settings.redis_url)
-_RECLUSTER_COUNTDOWN = 600  # seconds — wait for online clustering to finish
+_RECLUSTER_COUNTDOWN = 600        # seconds — wait for online clustering to finish
+_INCREMENTAL_CHECK_BUFFER = 5     # extra seconds buffer when rescheduling check task
+
+
+def get_dlq(event_id: str) -> dict:
+    """Return all failed photo_ids and their errors for an event (ops/debugging)."""
+    return _redis.hgetall(f"photocluster:dlq:{event_id}")
 
 
 # ── Task 1b: Batch face extraction (N photos per task) ───────────────────────
@@ -221,6 +291,14 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
             )
             db.commit()
 
+        # Feature flag: route to AWS Batch GPU inference when enabled
+        if settings.batch_enabled:
+            from app.batch_submit import submit_batch_extraction
+            job_id = submit_batch_extraction(
+                photo_ids, str(event_id), job_index=self.request.retries
+            )
+            return {"photo_ids": photo_ids, "routed_to": "batch", "job_id": job_id}
+
         # Step 2: parallel S3 downloads
         def _download(pid: str) -> tuple:
             key = s3_keys.get(pid)
@@ -249,21 +327,30 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
             for r in batch_results:
                 results_map[r.photo_id] = r
 
-        # Step 4: assign face_ids, collect crops for parallel upload
+        # Step 4: assign face_ids, collect crops + thumbnails for parallel upload
         all_face_rows: list[tuple[str, str, object]] = []  # (photo_id, face_id, det)
         all_crop_uploads: list[tuple[str, bytes]] = []     # (face_id, crop_bytes)
+        thumb_uploads: list[tuple[str, str, bytes]] = []   # (photo_id, thumb_key, thumb_bytes)
         photo_stats: dict[str, dict] = {}
 
         for pid in photo_ids:
             result = results_map.get(pid)
             if not result or result.error:
-                photo_stats[pid] = {"status": "failed", "face_count": 0, "width": 0, "height": 0}
+                photo_stats[pid] = {"status": "failed", "face_count": 0, "width": 0, "height": 0, "thumb_key": None}
                 continue
+            thumb_key: Optional[str] = None
+            raw_bytes = image_data.get(pid)
+            if raw_bytes:
+                tb = _make_thumbnail(raw_bytes)
+                if tb:
+                    thumb_key = f"thumbnails/{pid}.jpg"
+                    thumb_uploads.append((pid, thumb_key, tb))
             photo_stats[pid] = {
                 "status": "done",
                 "face_count": len(result.faces),
                 "width": result.image_width,
                 "height": result.image_height,
+                "thumb_key": thumb_key,
             }
             for det in result.faces:
                 face_id = str(uuid.uuid4())
@@ -274,18 +361,30 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
         for pid in failed_ids:
             photo_stats[pid] = {"status": "failed", "face_count": 0, "width": 0, "height": 0}
 
-        # Step 5: upload temp crops in parallel (outside DB session)
-        if all_crop_uploads:
-            def _upload_crop(face_id: str, crop_bytes: bytes) -> None:
-                upload_bytes(crop_bytes, f"temp-crops/{str(event_id)}/{face_id}.jpg", "image/jpeg")
+        # Step 5: upload temp crops + thumbnails in parallel (outside DB session)
+        def _upload_crop(face_id: str, crop_bytes: bytes) -> None:
+            upload_bytes(crop_bytes, f"temp-crops/{str(event_id)}/{face_id}.jpg", "image/jpeg")
 
+        def _upload_thumb(thumb_key: str, tb: bytes) -> None:
+            upload_bytes(tb, thumb_key, "image/jpeg")
+
+        s3_uploads = (
+            [(fid, cb, "crop") for fid, cb in all_crop_uploads] +
+            [(tk, tb, "thumb") for _, tk, tb in thumb_uploads]
+        )
+        if s3_uploads:
             with ThreadPoolExecutor(max_workers=8) as executor:
-                crop_futs = [executor.submit(_upload_crop, fid, cb) for fid, cb in all_crop_uploads]
-                for fut in as_completed(crop_futs):
+                futs = []
+                for key, data, kind in s3_uploads:
+                    if kind == "crop":
+                        futs.append(executor.submit(_upload_crop, key, data))
+                    else:
+                        futs.append(executor.submit(_upload_thumb, key, data))
+                for fut in as_completed(futs):
                     try:
                         fut.result()
                     except Exception:
-                        logger.warning("Temp crop upload failed in batch task")
+                        logger.warning("S3 upload failed in batch task")
 
         # Step 6: bulk INSERT face rows + bulk UPDATE photo rows
         with get_sync_session() as db:
@@ -312,34 +411,190 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
             for pid, stats in photo_stats.items():
                 db.execute(
                     text(
-                        "UPDATE photos SET status=:s, face_count=:fc, width=:w, height=:h "
-                        "WHERE id=:id"
+                        "UPDATE photos SET status=:s, face_count=:fc, width=:w, height=:h, "
+                        "s3_thumb_key=COALESCE(:tk, s3_thumb_key) WHERE id=:id"
                     ),
                     {
                         "s": stats["status"], "fc": stats["face_count"],
                         "w": stats["width"], "h": stats["height"],
-                        "id": uuid.UUID(pid),
+                        "tk": stats["thumb_key"], "id": uuid.UUID(pid),
                     },
                 )
 
             db.commit()
 
-        # Step 7: single DECRBY(N) — trigger clustering when counter hits 0
+        # Step 7: update counters + incremental/final cluster triggers
+        _settle    = settings.upload_settle_seconds
+        _threshold = settings.incremental_cluster_threshold
+        _7DAYS     = 7 * 86400
+
+        # 7a. Increment extracted counter; detect threshold crossings
+        new_extracted = _redis.incrby(f"photocluster:extracted:{str(event_id)}", n)
+        _redis.expire(f"photocluster:extracted:{str(event_id)}", _7DAYS)
+        prev_extracted = new_extracted - n
+
+        # 7b. Incremental cluster: fire for each threshold boundary crossed
+        if _threshold > 0:
+            prev_bucket = prev_extracted // _threshold
+            new_bucket  = new_extracted  // _threshold
+            for bucket_idx in range(int(prev_bucket) + 1, int(new_bucket) + 1):
+                dedup_key = f"photocluster:cluster_triggered:{str(event_id)}:{bucket_idx}"
+                if _redis.set(dedup_key, "1", nx=True, ex=3600):
+                    running_key = f"photocluster:cluster_running:{str(event_id)}"
+                    if _redis.exists(running_key):
+                        logger.info("Incremental cluster #%d skipped — cluster running event=%s", bucket_idx, event_id)
+                    else:
+                        logger.info("Incremental cluster #%d event=%s extracted=%d", bucket_idx, event_id, int(new_extracted))
+                        cluster_and_assign_task.apply_async(args=[str(event_id)], kwargs={"final": False}, queue="cluster")
+
+        # 7c. Backward-compat countdown DECRBY(N)
         remaining = _redis.decrby(f"photo-remaining:{str(event_id)}", n)
+
+        # 7d. Schedule settling-window final-cluster check (NX = only first batch wins)
+        check_key = f"photocluster:final_check_scheduled:{str(event_id)}"
+        if _redis.set(check_key, "1", nx=True, ex=_settle + 120):
+            check_and_trigger_final_cluster.apply_async(
+                args=[str(event_id)], queue="cluster", countdown=_settle
+            )
+            logger.info("Scheduled final-cluster check for event=%s in %ds", event_id, _settle)
+
+        # 7e. Legacy immediate cluster when photo-remaining hits 0
         if remaining <= 0:
-            logger.info("All photos done for event %s — triggering clustering", event_id)
-            cluster_and_assign_task.apply_async(args=[str(event_id)], queue="cluster")
-            lock_key = f"recluster-lock:{str(event_id)}"
-            if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
-                nightly_recluster_event.apply_async(
-                    args=[str(event_id)], queue="cluster", countdown=_RECLUSTER_COUNTDOWN
-                )
+            logger.info("photo-remaining=0 for event=%s — firing immediate cluster", event_id)
+            cluster_and_assign_task.apply_async(args=[str(event_id)], kwargs={"final": False}, queue="cluster")
 
         total_faces = sum(s["face_count"] for s in photo_stats.values())
         return {"photo_ids": photo_ids, "total_faces": total_faces, "batch_size": n}
 
     except Exception as exc:
         logger.exception("extract_faces_batch_task failed photo_ids=%s", photo_ids)
+        raise self.retry(exc=exc)
+
+
+# ── Task 1c: Check settling window and fire final cluster ─────────────────────
+
+@celery_app.task(
+    name="app.workers.celery_app.check_and_trigger_final_cluster",
+    bind=True,
+    max_retries=10,
+    default_retry_delay=60,
+)
+def check_and_trigger_final_cluster(self, event_id: str) -> dict:
+    """
+    Runs after upload_settle_seconds of silence. Fires cluster_and_assign_task(final=True)
+    once extraction is complete AND no new confirm arrived in the settle window.
+    Reschedules itself if the settle window hasn't passed or extraction is still running.
+    """
+    import time
+    _settle    = settings.upload_settle_seconds
+    _FINAL_TTL = 86400
+    _7DAYS     = 7 * 86400
+
+    try:
+        now = int(time.time())
+
+        last_confirm_raw = _redis.get(f"photocluster:last_confirm:{event_id}")
+        if last_confirm_raw is None:
+            return {"event_id": event_id, "action": "skipped_no_last_confirm"}
+
+        elapsed = now - int(last_confirm_raw)
+
+        # Settle window not passed — reschedule
+        if elapsed < _settle:
+            wait = (_settle - elapsed) + _INCREMENTAL_CHECK_BUFFER
+            logger.info("Final-cluster check deferred event=%s elapsed=%ds wait=%ds", event_id, elapsed, wait)
+            _redis.delete(f"photocluster:final_check_scheduled:{event_id}")
+            _redis.set(f"photocluster:final_check_scheduled:{event_id}", "1", ex=wait + 60)
+            raise self.retry(countdown=wait)
+
+        # Extraction not finished — reschedule
+        remaining_raw = _redis.get(f"photo-remaining:{event_id}")
+        remaining_count = int(remaining_raw) if remaining_raw is not None else 0
+        if remaining_count > 0:
+            logger.info("Final-cluster check: %d photos still extracting event=%s", remaining_count, event_id)
+            _redis.delete(f"photocluster:final_check_scheduled:{event_id}")
+            _redis.set(f"photocluster:final_check_scheduled:{event_id}", "1", ex=_settle + 120)
+            raise self.retry(countdown=_settle)
+
+        # Win the NX race → decide cheap vs full recluster based on new photo count
+        if _redis.set(f"photocluster:final_cluster_triggered:{event_id}", "1", nx=True, ex=_FINAL_TTL):
+            new_photos_raw = _redis.get(f"photocluster:new_photos_since_final:{event_id}")
+            new_photos = int(new_photos_raw) if new_photos_raw else 0
+            full_threshold = settings.partial_recluster_threshold
+
+            if new_photos < full_threshold:
+                logger.info(
+                    "Firing incremental merge event=%s new_photos=%d (< threshold %d)",
+                    event_id, new_photos, full_threshold,
+                )
+                cluster_and_assign_task.apply_async(
+                    args=[event_id], kwargs={"final": False}, queue="cluster"
+                )
+            else:
+                logger.info(
+                    "Firing full final cluster event=%s new_photos=%d (>= threshold %d)",
+                    event_id, new_photos, full_threshold,
+                )
+                cluster_and_assign_task.apply_async(
+                    args=[event_id], kwargs={"final": True}, queue="cluster"
+                )
+            return {
+                "event_id": event_id,
+                "action": "fired",
+                "new_photos": new_photos,
+                "full_recluster": new_photos >= full_threshold,
+            }
+
+        return {"event_id": event_id, "action": "skipped_duplicate"}
+
+    except self.MaxRetriesExceededError:
+        logger.error("check_and_trigger_final_cluster max retries exceeded event=%s", event_id)
+        return {"event_id": event_id, "action": "max_retries_exceeded"}
+    except Exception as exc:
+        logger.exception("check_and_trigger_final_cluster failed event=%s", event_id)
+        raise self.retry(exc=exc)
+
+
+# ── Task 1d: Cleanup transient Redis keys after final cluster ─────────────────
+
+@celery_app.task(
+    name="app.workers.celery_app.cleanup_event_redis_keys",
+    bind=True,
+    max_retries=2,
+)
+def cleanup_event_redis_keys(self, event_id: str) -> dict:
+    """
+    Delete all transient Redis keys for an event after final clustering is done.
+    Prevents key accumulation across many large events.
+    """
+    _7DAYS = 7 * 86400
+    try:
+        keys_to_delete = [
+            f"photo-remaining:{event_id}",
+            f"photocluster:total_photos:{event_id}",
+            f"photocluster:extracted:{event_id}",
+            f"photocluster:last_confirm:{event_id}",
+            f"photocluster:final_check_scheduled:{event_id}",
+            f"photocluster:cluster_running:{event_id}",
+            f"recluster-lock:{event_id}",
+        ]
+        # Scan for incremental bucket dedup keys
+        pattern = f"photocluster:cluster_triggered:{event_id}:*"
+        cursor = 0
+        while True:
+            cursor, keys = _redis.scan(cursor, match=pattern, count=100)
+            keys_to_delete.extend(k.decode() if isinstance(k, bytes) else k for k in keys)
+            if cursor == 0:
+                break
+
+        # Reset new_photos_since_final to 0 (don't delete — future uploads increment from 0)
+        _redis.set(f"photocluster:new_photos_since_final:{event_id}", "0", ex=_7DAYS)
+
+        deleted = _redis.delete(*keys_to_delete) if keys_to_delete else 0
+        logger.info("Cleaned up %d Redis keys for event=%s", deleted, event_id)
+        return {"event_id": event_id, "deleted_keys": deleted}
+    except Exception as exc:
+        logger.exception("cleanup_event_redis_keys failed event=%s", event_id)
         raise self.retry(exc=exc)
 
 
@@ -351,7 +606,7 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
     max_retries=2,
     default_retry_delay=120,
 )
-def cluster_and_assign_task(self, event_id: str) -> dict:
+def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
     """
     1. Load unassigned face embeddings for this event.
     2. DBSCAN within the event → tight temporary groups.
@@ -362,6 +617,9 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
     5. Create / update Cluster rows (centroid, face_count, event_count).
     """
     try:
+        # Debounce lock: signals extraction workers that clustering is active
+        _redis.set(f"photocluster:cluster_running:{event_id}", "1", ex=1800)  # 30min TTL
+
         with get_sync_session() as db:
             rows = db.execute(
                 select(
@@ -761,8 +1019,15 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
                         )
                     db.commit()
 
+        # ── Delete temp-crops for this event (avatars already promoted) ────
+        try:
+            deleted = delete_event_temp_crops(event_id)
+            logger.info("Deleted %d temp crops for event %s", deleted, event_id)
+        except Exception:
+            logger.warning("Temp crop cleanup failed for event %s — will retry on next recluster", event_id)
+
         total_assigned = len(assignments) + len(lq_assignments) + len(lq_new_assignments)
-        return {
+        result = {
             "event_id": event_id,
             "assigned": total_assigned,
             "hq_assigned": len(assignments),
@@ -772,7 +1037,23 @@ def cluster_and_assign_task(self, event_id: str) -> dict:
             "matched_clusters": len(updates) - (len(new_cluster_ids) - len(lq_new_updates)),
         }
 
+        _redis.delete(f"photocluster:cluster_running:{event_id}")
+        result["final"] = final
+
+        if final:
+            lock_key = f"recluster-lock:{event_id}"
+            if _redis.set(lock_key, "1", nx=True, ex=_RECLUSTER_COUNTDOWN + 60):
+                nightly_recluster_event.apply_async(
+                    args=[event_id], queue="cluster", countdown=_RECLUSTER_COUNTDOWN
+                )
+                logger.info("Scheduled nightly_recluster_event for event=%s", event_id)
+            # Cleanup all transient Redis keys now that finalization is complete
+            cleanup_event_redis_keys.apply_async(args=[event_id], queue="cluster", countdown=60)
+
+        return result
+
     except Exception as exc:
+        _redis.delete(f"photocluster:cluster_running:{event_id}")
         logger.exception("cluster_and_assign_task failed event=%s", event_id)
         raise self.retry(exc=exc)
 
