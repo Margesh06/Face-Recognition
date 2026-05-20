@@ -897,12 +897,12 @@ async def search_by_selfie(
 
     # CPU-only InsightFace — API server requires no GPU (selfie_search_ctx_id = -1)
     loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, extract_faces_cpu, data, "selfie")
+    result = await loop.run_in_executor(None, lambda: extract_faces_cpu(data, "selfie", min_score=0.4, min_size_px=20))
 
     if result.error:
         raise HTTPException(422, f"Could not process image: {result.error}")
     if not result.faces:
-        raise HTTPException(422, "No face detected. Please upload a clear photo of your face.")
+        raise HTTPException(422, "No face detected. Please upload a photo where your face is clearly visible and close to the camera.")
 
     # Pick the highest-confidence face from the selfie
     best_face = max(result.faces, key=lambda f: f.detection_score)

@@ -87,7 +87,7 @@ class ExtractionResult:
 
 # ── Main extraction function ──────────────────────────────────────────────────
 
-def _run_extraction(fa: FaceAnalysis, image_bytes: bytes, photo_id: str) -> ExtractionResult:
+def _run_extraction(fa: FaceAnalysis, image_bytes: bytes, photo_id: str, min_score: float | None = None, min_size_px: int | None = None) -> ExtractionResult:
     """
     Core extraction logic. Accepts an explicit FaceAnalysis instance so both
     GPU (extraction workers) and CPU (selfie search) paths share the same code.
@@ -104,9 +104,10 @@ def _run_extraction(fa: FaceAnalysis, image_bytes: bytes, photo_id: str) -> Extr
         raw_faces = fa.get(img)
 
         detected: list[DetectedFace] = []
+        _min_score = min_score if min_score is not None else settings.face_detection_min_score
         for face in raw_faces:
             score = float(face.det_score)
-            if score < settings.face_detection_min_score:
+            if score < _min_score:
                 continue
 
             # Bounding box → normalised relative coords
@@ -122,8 +123,9 @@ def _run_extraction(fa: FaceAnalysis, image_bytes: bytes, photo_id: str) -> Extr
             # Minimum face size — skip tiny detections (background clutter)
             face_w_px = x2 - x1
             face_h_px = y2 - y1
-            if settings.face_min_size_px > 0 and (
-                face_w_px < settings.face_min_size_px or face_h_px < settings.face_min_size_px
+            _min_size = min_size_px if min_size_px is not None else settings.face_min_size_px
+            if _min_size > 0 and (
+                face_w_px < _min_size or face_h_px < _min_size
             ):
                 logger.debug("Skipping tiny face (%.0fx%.0f px)", face_w_px, face_h_px)
                 continue
@@ -208,9 +210,9 @@ def extract_faces(image_bytes: bytes, photo_id: str) -> ExtractionResult:
     return _run_extraction(get_face_app(), image_bytes, photo_id)
 
 
-def extract_faces_cpu(image_bytes: bytes, photo_id: str) -> ExtractionResult:
+def extract_faces_cpu(image_bytes: bytes, photo_id: str, min_score: float | None = None, min_size_px: int | None = None) -> ExtractionResult:
     """CPU extraction — used by the selfie search endpoint (API needs no GPU)."""
-    return _run_extraction(get_face_app_cpu(), image_bytes, photo_id)
+    return _run_extraction(get_face_app_cpu(), image_bytes, photo_id, min_score=min_score, min_size_px=min_size_px)
 
 
 # ── Batch extraction ──────────────────────────────────────────────────────────

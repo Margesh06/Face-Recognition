@@ -208,7 +208,7 @@ def _face_quality_score(f: FaceRecord, for_anchor: bool = False) -> float:
 
 # ── Within-event DBSCAN ───────────────────────────────────────────────────────
 
-def group_faces_within_event(faces: list[FaceRecord]) -> list[WithinEventCluster]:
+def group_faces_within_event(faces: list[FaceRecord], eps: Optional[float] = None) -> list[WithinEventCluster]:
     """
     DBSCAN over faces in one event → temporary within-event groups.
     Each group will then be matched against global clusters.
@@ -221,7 +221,7 @@ def group_faces_within_event(faces: list[FaceRecord]) -> list[WithinEventCluster
     embeddings /= np.clip(norms, 1e-8, None)
 
     n = len(faces)
-    eps = settings.dbscan_eps
+    eps = eps if eps is not None else settings.dbscan_eps
     min_samples = settings.dbscan_min_samples
 
     if n <= _DBSCAN_SHARD_THRESHOLD:
@@ -401,9 +401,11 @@ def assign_within_event_clusters(
     updates: list[ClusterUpdate] = []
 
     for wc in within_event_clusters:
-        # 1. Check pending (same-batch) clusters first — 10% relaxed threshold (same event).
+        # 1. Check pending (same-batch) clusters first.
+        # Use dedicated same_event_merge_threshold (60%) — the old formula `threshold * 0.90`
+        # computed 34.2% which was re-merging DBSCAN-separated groups of different people.
         match: Optional[tuple[str, float]] = None
-        same_event_threshold = threshold * 0.90
+        same_event_threshold = settings.same_event_merge_threshold
         if pending_ids:
             sims = pending_mat @ wc.centroid          # (P,) — no vstack per iteration
             best_idx = int(np.argmax(sims))

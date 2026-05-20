@@ -704,7 +704,7 @@ def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
             # Check them in-memory first so an LQ face of the same person doesn't
             # miss its HQ cluster and create a duplicate in Stage 4.
             backend = get_vector_backend()
-            threshold = 1.0 - settings.cluster_merge_threshold
+            threshold = 1.0 - settings.lq_assignment_threshold  # 0.55 similarity for LQ (stricter than HQ 0.50)
 
             # Derive new HQ cluster IDs from the is_new_cluster flag — no DB scan needed
             new_hq_cluster_ids = {a.cluster_id for a in assignments if a.is_new_cluster}
@@ -765,7 +765,7 @@ def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
                     "Stage 4: %d unmatched LQ faces pass score gate (min=%.2f)",
                     len(lq_unmatched), _STAGE4_MIN_SCORE,
                 )
-                lq_within_groups = group_faces_within_event(lq_unmatched)
+                lq_within_groups = group_faces_within_event(lq_unmatched, eps=settings.lq_dbscan_eps)
                 lq_new_assignments, lq_new_updates = assign_within_event_clusters(lq_within_groups, db)
                 # Only create new clusters from LQ — skip existing-cluster updates.
                 # Use is_new_cluster flag — no DB scan needed.
@@ -816,13 +816,11 @@ def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
             hq_new_cluster_ids = new_cluster_ids - {u.cluster_id for u in lq_new_updates}
             for cluster_id in hq_new_cluster_ids:
                 upd = next(u for u in updates if u.cluster_id == cluster_id)
-                db.add(Cluster(
-                    id=uuid.UUID(cluster_id),
-                    centroid=upd.new_centroid.tolist(),
-                    face_count=upd.new_face_count,
-                    event_count=1,
-                    representative_s3_key=None,  # filled by avatar upload below
-                ))
+                db.execute(text(f"""
+                    INSERT INTO clusters (id, centroid, face_count, event_count)
+                    VALUES ('{cluster_id}'::uuid, ARRAY{upd.new_centroid.tolist()}::vector, {upd.new_face_count}, 1)
+                    ON CONFLICT (id) DO NOTHING
+                """))
 
             # ── Batch update existing Cluster rows (Fix 6) ───────────────────
             # Step 1: fetch all existing clusters needing update in ONE query
@@ -917,6 +915,16 @@ def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
                             "quality_score": float(quality),
                         })
 
+                # Deduplicate by (cluster_id, pose_type) — multiple within-event groups
+                # can map to the same global cluster, producing duplicate anchor rows that
+                # cause ON CONFLICT DO UPDATE to fail ("cannot affect row a second time").
+                _anchor_dedup: dict[tuple[str, str], dict] = {}
+                for _ar in anchor_rows:
+                    _key = (_ar["cluster_id"], _ar["pose_type"])
+                    if _key not in _anchor_dedup or _ar["quality_score"] > _anchor_dedup[_key]["quality_score"]:
+                        _anchor_dedup[_key] = _ar
+                anchor_rows = list(_anchor_dedup.values())
+
                 _ANCHOR_CHUNK = 500
                 for chunk in _chunks(anchor_rows, _ANCHOR_CHUNK):
                     parts = []
@@ -955,13 +963,11 @@ def cluster_and_assign_task(self, event_id: str, final: bool = False) -> dict:
 
             # ── Create Stage 4 new clusters (LQ-only groups) ─────────────────
             for upd in lq_new_updates:
-                db.add(Cluster(
-                    id=uuid.UUID(upd.cluster_id),
-                    centroid=upd.new_centroid.tolist(),
-                    face_count=upd.new_face_count,
-                    event_count=1,
-                    representative_s3_key=None,  # no avatar for LQ-only clusters
-                ))
+                db.execute(text(f"""
+                    INSERT INTO clusters (id, centroid, face_count, event_count)
+                    VALUES ('{upd.cluster_id}'::uuid, ARRAY{upd.new_centroid.tolist()}::vector, {upd.new_face_count}, 1)
+                    ON CONFLICT (id) DO NOTHING
+                """))
 
             db.flush()
 

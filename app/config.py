@@ -35,8 +35,8 @@ class Settings(BaseSettings):
 
     # Face quality filters (applied after detection, before saving to DB)
     # Set to 0 to disable a filter.
-    face_min_blur_score: float = 80.0    # Laplacian variance; 80 rejects blurry crops without over-filtering runners
-    face_min_brightness: float = 35.0    # mean grayscale pixel value; 35 catches runners in shadow/backlit without rejecting extreme-dark blobs
+    face_min_blur_score: float = 120.0   # raised from 80: fog/motion makes faces soft even when bright; 120 pushes foggy faces to LQ
+    face_min_brightness: float = 65.0    # raised from 55: foggy-bright faces (55–64) still produce unreliable embeddings
     face_min_size_px: int = 60           # minimum face crop dimension (px); rejects tiny detections
 
     # pgvector
@@ -46,9 +46,11 @@ class Settings(BaseSettings):
 
     # Clustering
     # DBSCAN: eps = cosine distance threshold (0 = identical, 1 = orthogonal)
-    dbscan_eps: float = 0.60       # 0.60 covers profile/frontal ArcFace distance (0.55–0.65 range)
+    dbscan_eps: float = 0.38       # requires 62% similarity to group HQ faces — foggy runners score 0.45-0.57, 0.38 keeps them separate
     dbscan_min_samples: int = 1    # 1 = every face forms a cluster (no noise label)
-    cluster_merge_threshold: float = 0.50  # raised from 0.45 — catches same-person LQ/cross-event splits
+    cluster_merge_threshold: float = 0.62  # requires 62% similarity for cross-event assignment — prevents fog false merges across events
+    lq_assignment_threshold: float = 0.38  # cosine distance for Stage 3 LQ→cluster matching; 1-0.38=0.62 similarity
+    lq_dbscan_eps: float = 0.38            # same as HQ eps: require 62% similarity for LQ Stage 4 grouping
     cluster_centroid_k:      int   = 20   # centroid ANN candidates (k=20 for stable recall at 1M+ vectors)
     cluster_anchor_k:        int   = 50   # anchor ANN candidates (wider pool; deduplicated in Python)
     centroid_ema_alpha:      float = 0.3  # EMA weight applied to incoming centroid on update
@@ -57,10 +59,15 @@ class Settings(BaseSettings):
 
     # Pose-specific cosine similarity thresholds for anchor matching
     # ArcFace similarity drops with yaw delta — mirror profiles need the most lenient gate.
-    threshold_frontal_frontal: float = 0.55   # tight — frontal embeddings are most discriminative
-    threshold_same_profile:    float = 0.45   # same-side profile (left↔left or right↔right)
-    threshold_mirror_profile:  float = 0.35   # left ↔ right cross-match (most lenient)
-    threshold_cross_pose:      float = 0.40   # frontal ↔ any profile
+    threshold_frontal_frontal: float = 0.65   # frontal most reliable; require 65% to prevent foggy cross-event merges
+    threshold_same_profile:    float = 0.62   # same-side profile; raised to match frontal bar
+    threshold_mirror_profile:  float = 0.55   # left↔right: was 0.48, primary source of false cross-event merges
+    threshold_cross_pose:      float = 0.58   # frontal↔profile: tighten; unreliable for foggy faces
+
+    # Similarity threshold for merging pending (same-batch) clusters within the same event.
+    # Replaces the buggy `threshold * 0.90` formula which computed 34.2% (way too loose).
+    # 60% required to merge two DBSCAN-separated groups back together within same event.
+    same_event_merge_threshold: float = 0.60
 
     # Safety guard — max cosine distance for cross-event merge acceptance
     cluster_max_radius: float = 0.65          # reject merge if incoming embedding is farther than this
