@@ -505,7 +505,7 @@ async def confirm_upload(
 
     event = await _get_or_create_event(slug, db)
 
-    # Guard: skip any photo_ids already in DB (idempotent retry safety)
+    # Guard 1: skip photo_ids already in DB (idempotent retry safety)
     incoming_ids = [uuid.UUID(i.photo_id) for i in items]
     existing_ids: set[str] = set(
         str(r) for r in (await db.scalars(
@@ -513,9 +513,26 @@ async def confirm_upload(
         )).all()
     )
 
+    # Guard 2: skip content_hashes already in DB for this event.
+    # Catches the case where the same file was issued different photo_ids across
+    # multiple prepare calls (browser retry / duplicate upload session) before any
+    # confirm committed a Photo row.
+    incoming_hashes = [i.content_hash for i in items if i.photo_id not in existing_ids]
+    existing_hashes: set[str] = set(
+        (await db.scalars(
+            select(Photo.content_hash)
+            .where(Photo.event_id == event.id)
+            .where(Photo.content_hash.in_(incoming_hashes))
+        )).all()
+    ) if incoming_hashes else set()
+
     photo_ids: list[str] = []
+    seen_hashes: set[str] = set()  # within-call dedup for repeated hashes in same batch
+
     for item in items:
         if item.photo_id in existing_ids:
+            continue
+        if item.content_hash in existing_hashes or item.content_hash in seen_hashes:
             continue
         db.add(Photo(
             id=uuid.UUID(item.photo_id),
@@ -527,6 +544,7 @@ async def confirm_upload(
             status="pending",
         ))
         photo_ids.append(item.photo_id)
+        seen_hashes.add(item.content_hash)
 
     await db.commit()
 
@@ -866,6 +884,73 @@ async def reprocess_event(
         extract_faces_task.apply_async(args=[str(pid)], queue="extract")
 
     return {"event_slug": slug, "photos_queued": len(photo_ids)}
+
+
+# ── ADMIN: dedup photos and faces already in DB ───────────────────────────────
+
+class DedupResult(BaseModel):
+    event_slug: str
+    duplicate_photos_removed: int
+    faces_removed: int
+
+
+@app.post("/api/v1/admin/dedup-photos/{slug}", response_model=DedupResult)
+async def dedup_photos(
+    slug: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    Remove duplicate Photo rows (same event + content_hash) created by prior
+    upload bugs. Keeps the row with status='done'; if none are done, keeps the
+    oldest. Face rows cascade-delete automatically via FK ON DELETE CASCADE.
+    """
+    event = await _get_event(slug, db)
+
+    dup_rows = (await db.execute(
+        text("""
+            SELECT content_hash,
+                   array_agg(id ORDER BY
+                       CASE WHEN status = 'done' THEN 0 ELSE 1 END,
+                       created_at ASC
+                   ) AS photo_ids
+            FROM   photos
+            WHERE  event_id = :event_id
+              AND  content_hash IS NOT NULL
+            GROUP  BY content_hash
+            HAVING COUNT(*) > 1
+        """),
+        {"event_id": event.id},
+    )).fetchall()
+
+    photos_removed = 0
+    faces_removed = 0
+
+    for row in dup_rows:
+        delete_ids = row.photo_ids[1:]   # first entry is the keeper
+
+        face_count = (await db.scalar(
+            text("SELECT COUNT(*) FROM faces WHERE photo_id = ANY(:ids)"),
+            {"ids": delete_ids},
+        )) or 0
+
+        await db.execute(
+            text("DELETE FROM photos WHERE id = ANY(:ids)"),
+            {"ids": delete_ids},
+        )
+
+        photos_removed += len(delete_ids)
+        faces_removed  += face_count
+
+    await db.commit()
+    logger.info(
+        "dedup_photos: event=%s removed %d duplicate photos, %d faces",
+        slug, photos_removed, faces_removed,
+    )
+    return DedupResult(
+        event_slug=slug,
+        duplicate_photos_removed=photos_removed,
+        faces_removed=faces_removed,
+    )
 
 
 # ── SELFIE SEARCH — user finds their own photos ───────────────────────────────

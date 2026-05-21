@@ -130,6 +130,10 @@ def extract_faces_task(self, photo_id: str) -> dict:
             photo = db.get(Photo, uuid.UUID(photo_id))
             if not photo:
                 return {"error": "photo not found"}
+            # Idempotency guard: skip photos already fully processed so a Celery
+            # retry after a post-commit crash doesn't re-extract and duplicate faces.
+            if photo.status == "done":
+                return {"photo_id": photo_id, "face_count": photo.face_count, "skipped": "already_done"}
             photo.status = "processing"
             event_id = photo.event_id
             db.commit()
@@ -145,6 +149,13 @@ def extract_faces_task(self, photo_id: str) -> dict:
                 photo.status = "failed"
                 db.commit()
                 return {"photo_id": photo_id, "face_count": 0, "error": result.error}
+
+            # Delete any stale face rows before inserting so that a Celery retry
+            # (task redelivered after a post-commit crash) never creates duplicates.
+            db.execute(
+                text("DELETE FROM faces WHERE photo_id = :pid"),
+                {"pid": photo.id},
+            )
 
             # Collect face_ids + crop bytes so we can upload temp crops after session closes
             face_crop_uploads: list[tuple[str, bytes]] = []
@@ -277,16 +288,20 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
         # Step 1: fetch photo metadata + mark as processing in one session
         with get_sync_session() as db:
             rows = db.execute(
-                select(Photo.id, Photo.s3_key, Photo.event_id)
+                select(Photo.id, Photo.s3_key, Photo.event_id, Photo.status)
                 .where(Photo.id.in_([uuid.UUID(pid) for pid in photo_ids]))
             ).all()
-            s3_keys = {str(r.id): r.s3_key for r in rows}
-            event_id = rows[0].event_id if rows else None
-            if not event_id:
-                return {"error": "photos not found", "photo_ids": photo_ids}
+            # Skip photos already done — idempotency guard so a Celery retry
+            # after a post-commit crash doesn't re-extract and re-insert faces.
+            pending_rows = [r for r in rows if r.status != "done"]
+            if not pending_rows:
+                return {"photo_ids": photo_ids, "total_faces": 0, "batch_size": n, "skipped": "all_done"}
+            s3_keys   = {str(r.id): r.s3_key for r in pending_rows}
+            event_id  = pending_rows[0].event_id
+            photo_ids = [str(r.id) for r in pending_rows]  # narrow to pending only
             db.execute(
                 Photo.__table__.update()
-                .where(Photo.id.in_([uuid.UUID(pid) for pid in photo_ids]))
+                .where(Photo.id.in_([r.id for r in pending_rows]))
                 .values(status="processing")
             )
             db.commit()
@@ -388,6 +403,14 @@ def extract_faces_batch_task(self, photo_ids: list) -> dict:
 
         # Step 6: bulk INSERT face rows + bulk UPDATE photo rows
         with get_sync_session() as db:
+            # Delete any stale face rows first so that a Celery retry (task
+            # redelivered after a post-commit crash) never creates duplicates.
+            if photo_ids:
+                db.execute(
+                    text("DELETE FROM faces WHERE photo_id = ANY(:ids)"),
+                    {"ids": [uuid.UUID(pid) for pid in photo_ids]},
+                )
+
             for photo_id, face_id, det in all_face_rows:
                 db.add(Face(
                     id=uuid.UUID(face_id),
